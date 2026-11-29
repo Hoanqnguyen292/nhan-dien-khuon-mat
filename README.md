@@ -118,7 +118,7 @@ Toàn bộ cấu hình nằm trong **`.env`** (copy từ `.env.example`):
 | `DEV_PASSWORD` | `developer` | Mật khẩu tài khoản developer (mở cổng debug) |
 | `PROCESS_FPS` | `12` | Số khung hình xử lý mỗi giây |
 | `JPEG_QUALITY` | `85` | Chất lượng JPEG khung hình preview |
-| `LOG_INTERVAL` | `8` | Khoảng chờ tối thiểu (giây) giữa 2 lần ghi nhật ký cùng một người (điểm danh theo buổi vẫn tối đa 1 dòng/buổi) |
+| `LOG_INTERVAL` | `8` | Số ngày giữ lại recognition_log (nhật ký nhận diện). Dùng để dọn log cũ tự động khi khởi động. Điểm danh theo buổi vẫn tối đa 1 dòng/buổi (khoảng cách không dùng LOG_INTERVAL). |
 | `MATCH_THRESHOLD` | `0.42` | **Khoảng cách** tối đa vẫn coi là khớp (nhỏ = nghiêm ngặt) |
 | `MATCH_MARGIN` | `0.10` | Độ lệch tối thiểu so với ứng viên thứ hai |
 | `DETECT_SCORE` | `0.62` | Ngưỡng chắc chắn của detector YuNet (0–1) |
@@ -264,7 +264,7 @@ của vai trò đang đăng nhập.
 
 #### 👩‍🏫 Giáo viên
 
-- Tạo tài khoản: **tên đăng nhập + mật khẩu (≥ 6 ký tự) + họ tên + chọn lớp**.
+- Tạo tài khoản: **tên đăng nhập + mật khẩu (≥ 8 ký tự, có chữ hoa, chữ thường, số) + họ tên + chọn lớp**.
   Tài khoản không có `password_hash` trong bảng trả về API.
 - Gán/bớt lớp sau đó bằng `PUT /api/teachers/<id>/classes`.
 

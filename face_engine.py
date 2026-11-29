@@ -1295,7 +1295,9 @@ class FaceEngine:
                     and self.matcher.dedup_distance(sid, emb) < dedup:
                 skipped += 1                      # gần như trùng mẫu cũ
                 continue
-            idx = len(list(folder.glob("*.jpg"))) // (2 if flip else 1)
+            # Tìm index lớn nhất hiện có để tránh ghi đè khi có gap (do clean_gallery di chuyển file)
+            existing = [int(f.stem[:3]) for f in folder.glob("*.jpg") if f.stem[:3].isdigit()]
+            idx = (max(existing) + 1) if existing else 0
             if not cv2.imwrite(str(folder / f"{idx:03d}.jpg"), sample):
                 continue
             if flip:

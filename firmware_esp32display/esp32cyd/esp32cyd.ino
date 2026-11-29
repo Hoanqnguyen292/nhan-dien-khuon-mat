@@ -51,8 +51,9 @@
 
 #define CYD_SELFTEST      1    // 1 = tu chay self-test luc boot (~2.5s)
 
-#define WIFI_SSID         "Test"
-#define WIFI_PASS         "88888888"
+// Mac dinh WiFi (se bi ghi de boi NVS neu da cau hinh)
+#define WIFI_SSID_DEFAULT "Test"
+#define WIFI_PASS_DEFAULT "88888888"
 
 #define CAM_IP_DEFAULT    "192.168.0.101"
 #define CAM_HTTP_PORT     80
@@ -126,6 +127,8 @@ enum StreamState { SS_OFF, SS_CONNECTING, SS_LIVE, SS_RETRY };
 static StreamState ss = SS_OFF;
 
 static char camIp[16] = CAM_IP_DEFAULT;
+static char wifiSsid[32] = "";
+static char wifiPass[64] = "";
 static bool udpReady = false;
 static bool resultHttpOpen = false;
 
@@ -1007,12 +1010,15 @@ static bool discoverCam(uint16_t waitMs) {
 static bool wifiConnect(uint32_t timeoutMs) {
   if (WiFi.status() == WL_CONNECTED) return true;
 
+  const char *ssid = wifiSsid[0] ? wifiSsid : WIFI_SSID_DEFAULT;
+  const char *pass = wifiPass[0] ? wifiPass : WIFI_PASS_DEFAULT;
+
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);
   WiFi.setHostname("cyd-face");
-  Serial.printf("[WiFi] Ket noi '%s' ...", WIFI_SSID);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.printf("[WiFi] Ket noi '%s' ...", ssid);
+  WiFi.begin(ssid, pass);
 
   uint32_t t0 = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < timeoutMs) {
@@ -1614,7 +1620,19 @@ void setup() {
     strncpy(camIp, saved.c_str(), sizeof(camIp) - 1);
     camIp[sizeof(camIp) - 1] = '\0';
   }
+  // NVS: load WiFi credentials
+  String ssid = prefs.getString("wifi_ssid", "");
+  String pass = prefs.getString("wifi_pass", "");
+  if (ssid.length()) {
+    strncpy(wifiSsid, ssid.c_str(), sizeof(wifiSsid) - 1);
+    wifiSsid[sizeof(wifiSsid) - 1] = '\0';
+  }
+  if (pass.length()) {
+    strncpy(wifiPass, pass.c_str(), sizeof(wifiPass) - 1);
+    wifiPass[sizeof(wifiPass) - 1] = '\0';
+  }
   Serial.printf("[CFG] IP cam: %s (mac dinh %s)\n", camIp, CAM_IP_DEFAULT);
+  Serial.printf("[CFG] WiFi SSID: %s\n", wifiSsid[0] ? wifiSsid : WIFI_SSID_DEFAULT);
 
   drawSplash("Dang ket noi WiFi...");
   if (!wifiConnect(20000)) {

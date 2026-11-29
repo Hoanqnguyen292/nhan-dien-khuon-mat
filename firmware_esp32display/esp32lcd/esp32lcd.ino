@@ -40,8 +40,9 @@
 #include <string.h>
 
 // ============================== CẤU HÌNH ==============================
-#define WIFI_SSID       "Test"
-#define WIFI_PASS       "88888888"
+// Mặc định WiFi (sẽ bị ghi đè bởi NVS nếu đã cấu hình)
+#define WIFI_SSID_DEFAULT "Test"
+#define WIFI_PASS_DEFAULT "88888888"
 
 #define CAM_IP_DEFAULT  "192.168.0.101"   // IP ESP32-CAM (du phong)
 #define CAM_PORT        80
@@ -69,6 +70,8 @@ static bool udpReady = false;
 static LiquidCrystal_PCF8574 *lcd = nullptr;
 
 static char camIp[16] = CAM_IP_DEFAULT;
+static char wifiSsid[32] = "";
+static char wifiPass[64] = "";
 static bool camOnline = false;
 static int  camFails = 0;
 
@@ -317,9 +320,11 @@ static void setKind(ShowKind k, uint32_t durMs) {
 // ============================ WIFI ============================
 static bool wifiConnect(uint32_t timeout_ms) {
   if (WiFi.status() == WL_CONNECTED) return true;
-  Serial.printf("[WiFi] Dang ket noi '%s' ... ", WIFI_SSID);
+  const char *ssid = wifiSsid[0] ? wifiSsid : WIFI_SSID_DEFAULT;
+  const char *pass = wifiPass[0] ? wifiPass : WIFI_PASS_DEFAULT;
+  Serial.printf("[WiFi] Dang ket noi '%s' ... ", ssid);
   WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  WiFi.begin(ssid, pass);
   uint32_t t0 = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < timeout_ms) {
     delay(250);
@@ -540,7 +545,19 @@ void setup() {
     strncpy(camIp, saved.c_str(), sizeof(camIp) - 1);
     camIp[sizeof(camIp) - 1] = '\0';
   }
+  // NVS: load WiFi credentials
+  String ssid = prefs.getString("wifi_ssid", "");
+  String pass = prefs.getString("wifi_pass", "");
+  if (ssid.length()) {
+    strncpy(wifiSsid, ssid.c_str(), sizeof(wifiSsid) - 1);
+    wifiSsid[sizeof(wifiSsid) - 1] = '\0';
+  }
+  if (pass.length()) {
+    strncpy(wifiPass, pass.c_str(), sizeof(wifiPass) - 1);
+    wifiPass[sizeof(wifiPass) - 1] = '\0';
+  }
   Serial.printf("[CFG] IP cam: %s (mac du %s)\n", camIp, CAM_IP_DEFAULT);
+  Serial.printf("[CFG] WiFi SSID: %s\n", wifiSsid[0] ? wifiSsid : WIFI_SSID_DEFAULT);
 
   // WiFi
   if (!wifiConnect(20000)) {

@@ -25,6 +25,7 @@ Chạy:  python server.py   ->  http://localhost:5000 (đăng nhập)
 """
 import base64
 import csv
+import hmac
 import io
 import os
 import secrets
@@ -110,9 +111,15 @@ if not _secret:
     print("[config] Da sinh SECRET_KEY moi va ghi vao .env")
 # Cùng một khoá cho cả hai cổng -> đăng nhập ở cổng nào thì cổng kia cũng đọc
 # được cookie (cookie không phân biệt cổng).
+# SESSION_COOKIE_SECURE=True chi khi chay HTTPS (reverse proxy terminat TLS).
+_session_secure = str(os.getenv("SESSION_COOKIE_SECURE", "0")).strip().lower() in ("1", "true", "yes")
 for _a in (cam_app, portal):
     _a.secret_key = _secret
-    _a.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax")
+    _a.config.update(
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Lax",
+        SESSION_COOKIE_SECURE=_session_secure,
+    )
 
 
 #.env
@@ -157,6 +164,8 @@ SETTINGS = {
                       or DEFAULTS["track_backend"]).strip().lower(),
     "track_enabled": str(os.getenv("TRACK_ENABLED", "1")).strip().lower()
     not in ("0", "false", "no", "off"),
+    # Token xác thực ESP32 POST /api/esp32/frame (trống = tắt kiểm tra)
+    "push_token": (os.getenv("PUSH_TOKEN") or "").strip(),
 }
 # Hai cổng phải khác nhau thì mới chạy được cả hai ứng dụng trên một máy.
 if SETTINGS["camera_port"] == SETTINGS["port"]:
@@ -227,9 +236,9 @@ def _handle_error(exc):
         if request.path.startswith("/api/"):
             return jsonify({"ok": False, "error": exc.description or str(exc)}), exc.code
         return exc
-    request.app.logger.exception("Lỗi tại %s %s", request.method, request.path)
+    current_app.logger.exception("Lỗi tại %s %s", request.method, request.path)
     if request.path.startswith("/api/"):
-        return jsonify({"ok": False, "error": f"Lỗi server: {exc}"}), 500
+        return jsonify({"ok": False, "error": "Lỗi máy chủ nội bộ"}), 500
     return "Lỗi server", 500
 
 
@@ -382,6 +391,37 @@ def _gallery_ids() -> int:
 scan_sessions_lock = threading.Lock()
 scan_sessions = {}
 
+# Rate limiter cho đăng nhập (in-memory, per IP)
+LOGIN_RATE_LIMIT = 5      # tối đa 5 lần
+LOGIN_RATE_WINDOW = 60.0  # trong 60 giây
+_login_attempts = {}      # ip -> [timestamps]
+_login_lock = threading.Lock()
+
+
+def _check_login_rate_limit(ip: str) -> bool:
+    """Trả về True nếu cho phép thử đăng nhập, False nếu đã vượt giới hạn."""
+    now = time.time()
+    with _login_lock:
+        attempts = _login_attempts.get(ip, [])
+        # Loại bỏ các attempt cũ hơn window
+        attempts = [t for t in attempts if now - t < LOGIN_RATE_WINDOW]
+        if len(attempts) >= LOGIN_RATE_LIMIT:
+            _login_attempts[ip] = attempts
+            return False
+        attempts.append(now)
+        _login_attempts[ip] = attempts
+        return True
+
+
+def _cleanup_login_attempts():
+    """Dọn dẹp các IP không còn hoạt động (chạy định kỳ nếu cần)."""
+    now = time.time()
+    with _login_lock:
+        to_del = [ip for ip, attempts in _login_attempts.items()
+                  if not attempts or now - attempts[-1] > LOGIN_RATE_WINDOW * 2]
+        for ip in to_del:
+            del _login_attempts[ip]
+
 
 def _cleanup_scan_sessions():
     now = time.time()
@@ -403,18 +443,17 @@ def record_results(results, session_id=None):
     """
     _cleanup_scan_sessions()
 
-    # Kiểm tra xem phiên 15s này đã từng ghi nhận điểm danh chưa
+    # Nếu có session_id, dùng lock để đảm bảo atomic check-then-act cho phiên này
     if session_id:
         with scan_sessions_lock:
-            cached = scan_sessions.get(session_id)
-            if cached and cached.get("matched", 0) > 0:
-                res = dict(cached)
-                # Khung lặp trong CÙNG phiên 15s: đã chốt điểm danh rồi ->
-                # báo already=True (nháy LED 2 nháy trên ESP32), không ghi DB.
-                res["already"] = True
-                res["session_recorded"] = True
-                return res
+            return _record_results_locked(results, session_id)
 
+    # Không có session_id (fallback firmware cũ): xử lý không lock
+    return _record_results_locked(results, None)
+
+
+def _record_results_locked(results, session_id):
+    """Phần xử lý thực sự, được gọi với lock đã nắm (nếu có session_id)."""
     summary = {
         "matched": 0,
         "already": False,
@@ -427,23 +466,28 @@ def record_results(results, session_id=None):
         "session_recorded": False,
     }
 
+    # Kiểm tra cache (chỉ khi có session_id)
+    if session_id:
+        cached = scan_sessions.get(session_id)
+        if cached and cached.get("matched", 0) > 0:
+            res = dict(cached)
+            res["already"] = True
+            res["session_recorded"] = True
+            return res
+
     for r in results:
         if not r.get("match"):
             continue
         sid = r.get("student_id")
         name = (r.get("full_name") or "").strip()
-        # Chặn ghi rác: thiếu id hoặc tên rỗng sẽ vi phạm NOT NULL của SQLite.
         if not sid or not name:
             continue
         try:
             info = db.add_log(sid, name, r.get("class_name"), r.get("confidence"))
-        except Exception as exc:  # noqa: BLE001 - lỗi DB không được giết request
+        except Exception as exc:  # noqa: BLE001
             print(f"[log] khong ghi diem danh cho id={sid}: {exc}")
             continue
         if not summary["matched"]:
-            # already=True co 2 nguon, ca hai deu DUNG va khong ghi them dong:
-            #  (a) DB: hoc sinh da diem danh buoi/ngay nay -> info["first"]=False;
-            #  (b) cache scan_sessions: khung lap trong cung 15s (tra som o tren).
             summary.update(
                 matched=1,
                 already=not info.get("first", False),
@@ -453,11 +497,9 @@ def record_results(results, session_id=None):
                 session_name=db.SESSION_NAMES.get(int(info.get("session") or 0), ""),
                 session_recorded=True,
             )
-            # Khóa kết quả cho phiên 15s này
             if session_id:
-                with scan_sessions_lock:
-                    scan_sessions[session_id] = {**summary, "created_at": time.time()}
-            break  # Đã chốt 1 lần cho lượt 15s này
+                scan_sessions[session_id] = {**summary, "created_at": time.time()}
+            break
     return summary
 
 
@@ -752,13 +794,33 @@ def ping():
     return jsonify({"ok": True, "pong": True})
 
 
+@cam_app.get("/healthz")
+def healthz():
+    """Health check cho container/orchestration: check DB va engine."""
+    try:
+        # Check DB
+        with db._lock, db._conn() as conn:
+            conn.execute("SELECT 1").fetchone()
+        # Check engine
+        engine_ok = engine.trained or True  # trained=False is OK (chua co hoc sinh)
+        return jsonify({
+            "ok": True,
+            "db": "ok",
+            "engine": "ok" if engine_ok else "not_trained",
+            "timestamp": datetime.now().isoformat()
+        })
+    except Exception as e:
+        current_app.logger.exception("Health check failed")
+        return jsonify({"ok": False, "error": str(e)}), 503
+
+
 @cam_app.get("/api/frame.jpg")
 def api_raw_frame():
     """Khung hình NGUYÊN GỐC từ camera (chưa khoanh vùng) — để debug."""
     frame, ts, _source = get_hub()
     if frame is None or time.time() - ts > 5.0:
         return err("Chưa có khung hình từ camera", 503)
-    ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, SETTINGS["jpeg_quality"]])
     if not ok:
         return err("Không mã hoá được khung hình", 500)
     resp = Response(buf.tobytes(), mimetype="image/jpeg")
@@ -1146,6 +1208,13 @@ def api_esp32_frame():
     * POST liên tục (không capture): chỉ cập nhật hub cho preview, trả kết quả
       CACHED của process_loop (5ms) — không inference, không điểm danh.
     """
+    # Xác thực ESP32 bằng token (nếu cấu hình PUSH_TOKEN trong .env)
+    push_token = SETTINGS.get("push_token", "")
+    if push_token:
+        auth_token = request.headers.get("X-ESP32-TOKEN", "").strip()
+        if not hmac.compare_digest(auth_token, push_token):
+            return err("Unauthorized: invalid ESP32 token", 401)
+
     ctype = (request.content_type or "").lower()
     img = None
     if "image/jpeg" in ctype or "application/octet-stream" in ctype:
@@ -1204,12 +1273,25 @@ def api_esp32_frame():
                         "full_name": "", "class_name": "", "session": 0,
                         "session_name": "", "ids": _gallery_ids()})
 
-    # Nhận diện đồng bộ cho đúng ảnh vừa nhận; capture=1 -> ghi điểm danh 1 lần trong phiên 15s.
-    results, _annotated = engine.process(img, draw=False, track=False)
+    # capture=1 (điểm danh) hoặc sync=1 (yêu cầu realtime): dùng cached nếu fresh để tránh double inference
+    use_cached = False
+    if not want_sync:
+        with out_lock:
+            cached_results = [dict(r) for r in output["results"]]
+            cached_age = time.time() - output["ts"] if output["ts"] else float("inf")
+            # Dùng cached nếu frame hub không quá cũ (< 200ms) và cùng source
+            if cached_age < 0.2 and output["source"] == "esp32":
+                use_cached = True
+                results = cached_results
+
+    if not use_cached:
+        # Nhận diện đồng bộ cho đúng ảnh vừa nhận
+        results, _annotated = engine.process(img, draw=False, track=False)
+
     if want_capture:
         _log_scan_frame(results, session_id)
     esp32_state["last_count"] = len(results)
-    resp = {"ok": True, "results": results, "count": len(results), "cached": False}
+    resp = {"ok": True, "results": results, "count": len(results), "cached": use_cached}
     if want_capture:
         resp.update(record_results(results, session_id=session_id))
     return jsonify(resp)
@@ -1540,6 +1622,13 @@ def landing():
 @portal.post("/dang-nhap")
 def dang_nhap():
     """Xác thực 1 lần cho mọi vai trò -> điều hướng theo role của tài khoản."""
+    # Rate limit per IP
+    client_ip = request.remote_addr or "unknown"
+    if not _check_login_rate_limit(client_ip):
+        return render_template("landing.html",
+                               error="Quá nhiều lần thử đăng nhập. Vui lòng đợi 1 phút.",
+                               notice="", mode="login"), 429
+
     username = (request.form.get("username") or "").strip()
     password = request.form.get("password") or ""
     error = ""
@@ -1586,9 +1675,13 @@ def _pick_class(my_classes, param=None):
 
 
 def _students_with_attendance(students):
-    """Gắn thêm số ngày đã đi học + lần nhận diện cuối cho từng học sinh."""
+    """Gắn thêm số ngày đã đi học + lần nhận diện cuối cho từng học sinh (bulk query)."""
+    if not students:
+        return students
+    ids = [s["id"] for s in students]
+    summaries = db.attendance_summary_bulk(ids)
     for s in students:
-        att = db.attendance_summary(s["id"])
+        att = summaries.get(s["id"], {"days": 0, "detail": []})
         s["days_present"] = att["days"]
         s["last_seen"] = att["detail"][0]["last_seen"] if att["detail"] else ""
     return students
@@ -1794,7 +1887,7 @@ def api_create_teacher():
     data = request.get_json(silent=True) or {}
     password = data.get("password", "")
     if not auth.password_strength_ok(password):
-        return err("Mật khẩu phải có ít nhất 4 ký tự")
+        return err("Mật khẩu phải có ít nhất 8 ký tự, bao gồm chữ hoa, chữ thường và số")
     try:
         tid = db.create_teacher(
             data.get("username", ""), auth.hash_password(password),

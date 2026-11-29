@@ -58,7 +58,14 @@ def check_admin_password(password: str, configured: str) -> bool:
 
 
 def password_strength_ok(password: str) -> bool:
-    return len(password or "") >= 4
+    """Kiểm tra độ mạnh mật khẩu: ít nhất 8 ký tự, có chữ hoa, chữ thường, số."""
+    pwd = password or ""
+    if len(pwd) < 8:
+        return False
+    has_upper = any(c.isupper() for c in pwd)
+    has_lower = any(c.islower() for c in pwd)
+    has_digit = any(c.isdigit() for c in pwd)
+    return has_upper and has_lower and has_digit
 
 
 #phiên đăng nhập
@@ -135,15 +142,19 @@ def current_teacher():
 
 
 def teacher_class_names() -> list:
-    """Các lớp giáo viên được xem. Rỗng nếu không phải giáo viên."""
+    """Các lớp giáo viên được xem. Rỗng nếu không phải giáo viên.
+    
+    Luôn truy vấn DB để đảm bảo phân quyền cập nhật ngay lập tức
+    (tránh cache session stale khi admin gán lại lớp)."""
     if not is_teacher():
         return []
-    if "teacher_classes" in session:
-        return list(session["teacher_classes"])
     tid = session.get("teacher_id")
-    names = db.teacher_class_names(int(tid)) if tid is not None else []
-    session["teacher_classes"] = names
-    return names
+    return db.teacher_class_names(int(tid)) if tid is not None else []
+
+
+def invalidate_teacher_classes_cache() -> None:
+    """Xoá cache lớp của giáo viên trong session (gọi khi admin cập nhật phân quyền)."""
+    session.pop("teacher_classes", None)
 
 
 def can_see_class(class_name: str) -> bool:

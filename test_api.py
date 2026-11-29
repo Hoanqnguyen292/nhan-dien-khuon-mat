@@ -325,84 +325,86 @@ def main():
     srv = ThreadingHTTPServer(("127.0.0.1", 8090),
                               lambda *a, **kw: FakePhone(*a, img=A[0], dark=dark, **kw))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    r = dev.post(f"{CAM}/api/config", json={
-        "stream_url": "http://127.0.0.1:8090/video", "restart": True})
-    check("Lưu cấu hình camera", r.ok, r.text)
-    check("STREAM_URL được ghi vào file .env",
-          "127.0.0.1:8090" in (HERE / ".env").read_text(encoding="utf-8"),
-          (HERE / ".env").read_text(encoding="utf-8"))
-
-    # Ngưỡng dùng đơn vị khác nhau tuỳ mô hình: cosin (0..2) hay LBPH (0..150)
-    metric = engine.get("metric", "lbph")
-    new_thr = 0.33 if metric == "cosine" else 65
+    orig_url = dev.get(f"{CAM}/api/config").json().get("stream_url", "")
     orig_thr = dev.get(f"{CAM}/api/config").json()["match_threshold"]
-    r = dev.post(f"{CAM}/api/config", json={"match_threshold": new_thr})
-    d = dev.get(f"{CAM}/api/config").json()
-    st = dev.get(f"{CAM}/api/status").json()
-    env_txt = (HERE / ".env").read_text(encoding="utf-8")
-    check("Đổi MATCH_THRESHOLD qua API + .env",
-          r.ok and d["match_threshold"] == new_thr and st["threshold"] == new_thr
-          and f"MATCH_THRESHOLD={new_thr}" in env_txt.replace(" ", ""),
-          json.dumps(d))
-    dev.post(f"{CAM}/api/config", json={"match_threshold": orig_thr})
+    try:
+        r = dev.post(f"{CAM}/api/config", json={
+            "stream_url": "http://127.0.0.1:8090/video", "restart": True})
+        check("Lưu cấu hình camera", r.ok, r.text)
+        check("STREAM_URL được ghi vào file .env",
+              "127.0.0.1:8090" in (HERE / ".env").read_text(encoding="utf-8"),
+              (HERE / ".env").read_text(encoding="utf-8"))
 
-    phone_ok = False
-    for _ in range(30):
-        time.sleep(0.5)
+        # Ngưỡng dùng đơn vị khác nhau tuỳ mô hình: cosin (0..2) hay LBPH (0..150)
+        metric = engine.get("metric", "lbph")
+        new_thr = 0.33 if metric == "cosine" else 65
+        r = dev.post(f"{CAM}/api/config", json={"match_threshold": new_thr})
+        d = dev.get(f"{CAM}/api/config").json()
         st = dev.get(f"{CAM}/api/status").json()
-        if st["camera"]["connected"] and st["frame_source"] == "phone":
-            phone_ok = True
-            break
-    check("Kết nối được luồng MJPEG", phone_ok,
-          json.dumps(st.get("camera", {})))
-    check("Có kết quả nhận diện từ luồng",
-          phone_ok and any(x["match"] for x in st.get("results", [])),
-          json.dumps(st.get("results", [])))
+        env_txt = (HERE / ".env").read_text(encoding="utf-8")
+        check("Đổi MATCH_THRESHOLD qua API + .env",
+              r.ok and d["match_threshold"] == new_thr and st["threshold"] == new_thr
+              and f"MATCH_THRESHOLD={new_thr}" in env_txt.replace(" ", ""),
+              json.dumps(d))
 
-    with dev.get(f"{CAM}/video_feed", stream=True, timeout=10) as v:
-        chunk = next(v.iter_content(chunk_size=65536))
-    check("GET /video_feed trả MJPEG có JPEG",
-          b"\xff\xd8" in chunk and b"Content-Type: image/jpeg" in chunk,
-          str(len(chunk)))
-    check("video_feed KHÔNG mở cho người lạ",
-          requests.get(f"{CAM}/video_feed", stream=True,
-                       allow_redirects=False).status_code in (302, 401))
+        phone_ok = False
+        for _ in range(30):
+            time.sleep(0.5)
+            st = dev.get(f"{CAM}/api/status").json()
+            if st["camera"]["connected"] and st["frame_source"] == "phone":
+                phone_ok = True
+                break
+        check("Kết nối được luồng MJPEG", phone_ok,
+              json.dumps(st.get("camera", {})))
+        check("Có kết quả nhận diện từ luồng",
+              phone_ok and any(x["match"] for x in st.get("results", [])),
+              json.dumps(st.get("results", [])))
 
-    print("\n--- 6b. Theo dõi mặt trên luồng (ô vuông + ID ổn định) ---")
-    track_ids, boxes, named, any_face = set(), [], 0, False
-    for _ in range(40):
-        time.sleep(0.25)
-        st = dev.get(f"{CAM}/api/status").json()
-        for x in st.get("results", []):
-            any_face = True
-            if x.get("track_id") is not None:
-                track_ids.add(x["track_id"])
-                boxes.append(tuple(x["square"]))
-            if x.get("match"):
-                named += 1
-    print(f"  {len(track_ids)} ID track, {named} khung đã nhận tên, "
-          f"{st.get('engine', {}).get('timing_ms')}")
-    check("Luồng video có mặt để theo dõi", any_face)
-    check("mọi kết quả có ID track", len(boxes) > 5, len(boxes))
-    check("ID track ổn định (không nhân bản ẩu)", len(track_ids) <= 2, track_ids)
-    check("ô vuông luôn vuông kể cả lúc mất dặt",
-          all(abs(b[2] - b[3]) <= 2 for b in boxes),
-          [b for b in boxes if abs(b[2] - b[3]) > 2][:3])
-    check("ô vuông bám người (không đứng yên ở 0,0)",
-          any(b[0] > 2 and b[1] > 2 for b in boxes), boxes[:3])
-    check("tên hiện ra và giữ nguyên sau khi mất dặt", named > 5, named)
+        with dev.get(f"{CAM}/video_feed", stream=True, timeout=10) as v:
+            chunk = next(v.iter_content(chunk_size=65536))
+        check("GET /video_feed trả MJPEG có JPEG",
+              b"\xff\xd8" in chunk and b"Content-Type: image/jpeg" in chunk,
+              str(len(chunk)))
+        check("video_feed KHÔNG mở cho người lạ",
+              requests.get(f"{CAM}/video_feed", stream=True,
+                           allow_redirects=False).status_code in (302, 401))
 
-    print("\n--- 7. Nhật ký + dọn dẹp ---")
-    time.sleep(1)
-    r = dev.get(f"{CAM}/api/log")
-    check("Nhật ký có dữ liệu", len(r.json()["log"]) >= 1, r.text)
+        print("\n--- 6b. Theo dõi mặt trên luồng (ô vuông + ID ổn định) ---")
+        track_ids, boxes, named, any_face = set(), [], 0, False
+        for _ in range(40):
+            time.sleep(0.25)
+            st = dev.get(f"{CAM}/api/status").json()
+            for x in st.get("results", []):
+                any_face = True
+                if x.get("track_id") is not None:
+                    track_ids.add(x["track_id"])
+                    boxes.append(tuple(x["square"]))
+                if x.get("match"):
+                    named += 1
+        print(f"  {len(track_ids)} ID track, {named} khung đã nhận tên, "
+              f"{st.get('engine', {}).get('timing_ms')}")
+        check("Luồng video có mặt để theo dõi", any_face)
+        check("mọi kết quả có ID track", len(boxes) > 5, len(boxes))
+        check("ID track ổn định (không nhân bản ẩu)", len(track_ids) <= 2, track_ids)
+        check("ô vuông luôn vuông kể cả lúc mất dặt",
+              all(abs(b[2] - b[3]) <= 2 for b in boxes),
+              [b for b in boxes if abs(b[2] - b[3]) > 2][:3])
+        check("ô vuông bám người (không đứng yên ở 0,0)",
+              any(b[0] > 2 and b[1] > 2 for b in boxes), boxes[:3])
+        check("tên hiện ra và giữ nguyên sau khi mất dặt", named > 5, named)
 
-    # Khôi phục cấu hình .env như ban đầu (không xoá URL camera thật)
-    dev.post(f"{CAM}/api/config", json={"stream_url": orig_url})
-    check("Khôi phục STREAM_URL trong .env",
-          orig_url in (HERE / ".env").read_text(encoding="utf-8"),
-          orig_url)
-    srv.shutdown()
+        print("\n--- 7. Nhật ký + dọn dẹp ---")
+        time.sleep(1)
+        r = dev.get(f"{CAM}/api/log")
+        check("Nhật ký có dữ liệu", len(r.json()["log"]) >= 1, r.text)
+    finally:
+        # Khôi phục cấu hình .env như ban đầu (không xoá URL camera thật)
+        dev.post(f"{CAM}/api/config", json={"stream_url": orig_url})
+        dev.post(f"{CAM}/api/config", json={"match_threshold": orig_thr})
+        check("Khôi phục STREAM_URL trong .env",
+              orig_url in (HERE / ".env").read_text(encoding="utf-8"),
+              orig_url)
+        srv.shutdown()
 
     # Xoá học sinh khi khuôn mặt vẫn đang hiện trên khung: kết quả cũ có thể
     # còn student_id đã xoá. Thread xử lý phải sống sót, điểm danh vẫn ghi được.

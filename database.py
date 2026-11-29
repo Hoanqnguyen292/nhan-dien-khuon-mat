@@ -149,6 +149,14 @@ def init_db():
         )
         conn.commit()
 
+        # Indexes để tăng tốc truy vấn thường dùng
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_attendance_day ON attendance(day)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_students_class ON students(class_name)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_absences_day ON absences(day)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_recognition_log_seen_at ON recognition_log(seen_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_teacher_classes_teacher ON teacher_classes(teacher_id)")
+        conn.commit()
+
         _migrate_students(conn)
         _migrate_classes(conn)
         _migrate_users(conn)
@@ -577,13 +585,12 @@ def list_classes():
         rows = conn.execute(
             """SELECT c.id, c.name, c.schedule,
                       COUNT(s.id) AS total,
-                      (SELECT COUNT(*) FROM attendance a
-                         JOIN students s2 ON s2.id = a.student_id
-                        WHERE a.day = ? AND s2.class_name = c.name) AS present
-                 FROM classes c
-                 LEFT JOIN students s ON s.class_name = c.name
-                GROUP BY c.id, c.name
-                ORDER BY c.name""",
+                      COUNT(DISTINCT a.student_id) AS present
+                  FROM classes c
+                  LEFT JOIN students s ON s.class_name = c.name
+                  LEFT JOIN attendance a ON a.student_id = s.id AND a.day = ?
+                 GROUP BY c.id, c.name
+                 ORDER BY c.name""",
             (today,),
         ).fetchall()
         out = []
@@ -699,6 +706,36 @@ def attendance_summary(student_id: int):
         item["sessions"] = sorted(int(s) for s in str(item.get("sessions") or "").split(",") if s)
         detail.append(item)
     return {"days": len(detail), "detail": detail}
+
+
+def attendance_summary_bulk(student_ids: list[int]) -> dict[int, dict]:
+    """Lấy attendance_summary cho nhiều học sinh cùng lúc (1 query).
+    
+    Trả về dict: student_id -> {"days": int, "detail": [...]}."""
+    if not student_ids:
+        return {}
+    placeholders = ",".join("?" for _ in student_ids)
+    with _lock, _conn() as conn:
+        rows = conn.execute(
+            f"""SELECT student_id, day, MIN(first_seen) AS first_seen, MAX(last_seen) AS last_seen,
+                      SUM(hits) AS hits, GROUP_CONCAT(session) AS sessions
+                 FROM attendance WHERE student_id IN ({placeholders})
+                GROUP BY student_id, day ORDER BY student_id, day DESC""",
+            student_ids,
+        ).fetchall()
+    # Group by student_id
+    by_student: dict[int, list] = {}
+    for r in rows:
+        sid = r["student_id"]
+        item = dict(r)
+        item["sessions"] = sorted(int(s) for s in str(item.get("sessions") or "").split(",") if s)
+        by_student.setdefault(sid, []).append(item)
+    # Build result for all requested student_ids (empty for those with no attendance)
+    result = {}
+    for sid in student_ids:
+        detail = by_student.get(sid, [])
+        result[sid] = {"days": len(detail), "detail": detail}
+    return result
 
 
 def attendance_in_range(student_id: int, start: str, end: str):
