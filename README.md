@@ -225,19 +225,19 @@ hướng theo vai trò của tài khoản:
 
 | Tab | Quản trị | Giáo viên |
 |---|:---:|:---:|
-| 📊 **Tổng quan** — ô số liệu, sĩ số lớp, biểu đồ 7 ngày | ✔ | |
-| 👦 **Đăng ký khuôn mặt** — upload ảnh + danh sách/sửa học sinh | ✔ | ✔ (lớp mình) |
-| 🗓️ **Hôm nay** — bảng đủ/thiếu/vắng/nghỉ theo buổi | ✔ | ✔ (lớp mình) |
-| 🗓️ **Điểm danh** — lưới theo tháng (●◐N✕) | ✔ (mọi lớp) | |
-| 📈 **Báo cáo** — ngày/tuần/tháng + **tải CSV** | ✔ | ✔ (lớp mình) |
-| 🏫 **Lớp & lịch học** — thêm/xoá/đổi tên lớp + khung giờ buổi | ✔ | |
-| 👩‍🏫 **Giáo viên** — tạo tài khoản, gán lớp | ✔ | |
-| ⚙️ **Hệ thống** — CPU/RAM/ổ đĩa, engine, cổng dịch vụ | ✔ | |
+| **Tổng quan** — ô số liệu, sĩ số lớp, biểu đồ 7 ngày | ✔ | |
+| **Đăng ký khuôn mặt** — upload ảnh + danh sách/sửa học sinh | ✔ | ✔ (lớp mình) |
+| **Hôm nay** — bảng đủ/thiếu/vắng/nghỉ theo buổi | ✔ | ✔ (lớp mình) |
+| **Điểm danh** — lưới theo tháng (●◐N✕) | ✔ (mọi lớp) | |
+| **Báo cáo** — ngày/tuần/tháng + **tải CSV** | ✔ | ✔ (lớp mình) |
+| **Lớp & lịch học** — thêm/xoá/đổi tên lớp + khung giờ buổi | ✔ | |
+| **Giáo viên** — tạo tài khoản, gán lớp | ✔ | |
+| **Hệ thống** — CPU/RAM/ổ đĩa, engine, cổng dịch vụ | ✔ | |
 
 Gõ tay `?tab=` của vai trò khác cũng không lộ nội dung — server đưa về tab hợp lệ
 của vai trò đang đăng nhập.
 
-#### 👦 Đăng ký khuôn mặt (upload ảnh — không chụp camera)
+####  Đăng ký khuôn mặt (upload ảnh — không chụp camera)
 
 - Chọn lớp, nhập **họ tên + ngày sinh**, **chọn 1–8 ảnh** có sẵn (jpg/png) → **Đăng ký**.
 - Danh sách bên phải: tìm theo tên/lớp, **Thêm mẫu** (upload thêm ảnh), **Sửa**
@@ -246,7 +246,7 @@ của vai trò đang đăng nhập.
 - **Chỉ nên đăng ký một người trong mỗi ảnh.** Ảnh có nhiều mặt sẽ bị từ chối hoặc
   lấy mặt lớn nhất.
 
-#### 🗓️ Hôm nay & 📈 Báo cáo
+####  Hôm nay &  Báo cáo
 
 - **Hôm nay:** mỗi học sinh 1 dòng với trạng thái theo từng buổi:
   **đủ** (● điểm đủ 2 buổi / ● 1 buổi lớp 1 buổi) · **thiếu** (◐ thiếu buổi) ·
@@ -255,14 +255,14 @@ của vai trò đang đăng nhập.
 - **Báo cáo:** chọn lớp + khoảng ngày/tuần/tháng → bảng trạng thái từng ngày +
   tổng hợp, nút **Tải CSV** (kèm BOM `﻿` nên Excel mở đúng tiếng Việt).
 
-#### 🏫 Lớp & lịch học
+####  Lớp & lịch học
 
 - Thêm / xoá / **đổi tên lớp** (tên tự chuẩn hoá: `12 a1` → `12A1`). Lớp còn học
   sinh thì bắt buộc chọn lớp đích để chuyển sang — không bao giờ mất dữ liệu.
 - **Lịch học:** 1 hoặc 2 buổi/ngày + khung giờ bắt đầu/kết thúc mỗi buổi →
   quyết định học sinh được tính điểm mấy lần trong ngày (tối đa 1 lần/buổi).
 
-#### 👩‍🏫 Giáo viên
+####  Giáo viên
 
 - Tạo tài khoản: **tên đăng nhập + mật khẩu (≥ 8 ký tự, có chữ hoa, chữ thường, số) + họ tên + chọn lớp**.
   Tài khoản không có `password_hash` trong bảng trả về API.
@@ -272,11 +272,11 @@ của vai trò đang đăng nhập.
 
 | Màu | Ý nghĩa |
 |---|---|
-| ✅ xanh lá | **có mặt** / điểm đủ buổi |
-| 🔵 xanh dương | **thiếu** buổi (◐ — có điểm nhưng chưa đủ) |
-| ⚠ hổ phách | **nghỉ** (đã có lý do) |
-| ❌ đỏ | **không điểm danh** (✕) |
-| ⚪ xám | **chưa tới ngày / chưa tới buổi** |
+|  xanh lá | **có mặt** / điểm đủ buổi |
+|  xanh dương | **thiếu** buổi (◐ — có điểm nhưng chưa đủ) |
+|  hổ phách | **nghỉ** (đã có lý do) |
+|  đỏ | **không điểm danh** (✕) |
+|  xám | **chưa tới ngày / chưa tới buổi** |
 
 Chữ dùng **Be Vietnam Pro** (tự host trong `static/fonts/`, chạy offline), số liệu
 và giờ dùng **JetBrains Mono**.
@@ -582,9 +582,9 @@ nhan-dien-khuon-mat-main/
 ├── static/fonts/*.woff2
 ├── templates/
 │   ├── base.html       # khung chung: điều hướng theo vai trò, đăng xuất
-│   ├── landing.html    # 🎓 1 trang đăng nhập duy nhất (cổng PORT)
-│   ├── portal.html     # 🗂️ Trang quản lý DUY NHẤT — 8 tab admin / 3 tab GV
-│   └── index.html      # 🛠️ Trang debug developer (cổng CAMERA_PORT): preview,
+│   ├── landing.html    #  1 trang đăng nhập duy nhất (cổng PORT)
+│   ├── portal.html     #  Trang quản lý DUY NHẤT — 8 tab admin / 3 tab GV
+│   └── index.html      #  Trang debug developer (cổng CAMERA_PORT): preview,
 │                       #    cấu hình engine, cài ESP32, bật/tắt cam, thử capture
 ├── CameraWebServer_copy_20261009125906/   # firmware ESP32-CAM (xem README riêng)
 └── data/
