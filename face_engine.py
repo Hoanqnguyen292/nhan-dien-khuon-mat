@@ -474,7 +474,7 @@ class FaceMatcher:
         """
         db.init_db()      # bảng phải tồn tại (để engine dùng được ngoài server.py)
         known = {int(s["id"]) for s in db.list_students()}
-        vectors, grays, counts = {}, {}, {}
+        vectors, grays, counts, base_vectors = {}, {}, {}, {}
         if db.FACE_DIR.exists():
             for folder in sorted(db.FACE_DIR.iterdir()):
                 if not folder.is_dir():
@@ -487,23 +487,39 @@ class FaceMatcher:
                     print(f"[face] Thu muc mao data/faces/{sid} (khong co hoc sinh"
                           " nay trong DB) -> bo qua, khong nap vao gallery")
                     continue
-                vlist, glist = [], []
+                vlist, glist, alist = [], [], []
+                photo_stems = set()
                 for path in sorted(folder.glob("*.jpg")):
                     img = cv2.imread(str(path))
                     if img is None or img.size == 0:
                         continue
                     if self._sf is not None:
                         emb = self.embed(_as_sface_input(img))
-                        if emb is not None:
-                            vlist.append(emb)
+                        if emb is None:
+                            continue
+                        vlist.append(emb)
+                        alist.append(emb)
+                        # Thêm bản lật 180° vào bộ so khớp: camera có thể bị
+                        # gắn ngược, hoặc mẫu cũ lỡ lưu ngược (EXIF trước đây
+                        # không được xoay). Nhờ vậy mặt xuôi/ngược đều khớp
+                        # mà không phải xoay ảnh lúc nhận diện.
+                        emb180 = self.embed(
+                            _as_sface_input(cv2.rotate(img, cv2.ROTATE_180)))
+                        if emb180 is not None:
+                            alist.append(emb180)
                     else:
                         glist.append(cv2.resize(
                             cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), LBPH_SIZE))
+                    # Bản _flip cùng ảnh gốc chỉ tính là một ảnh tải lên.
+                    photo_stems.add(path.stem.removesuffix("_flip"))
                 if vlist:
-                    vectors[sid] = np.asarray(vlist, np.float32)
+                    # `gallery` dùng để so khớp (có thêm bản xoay 180°);
+                    # `base_vectors` giữ mẫu gốc để tính ngưỡng riêng chính xác.
+                    vectors[sid] = np.asarray(alist, np.float32)
+                    base_vectors[sid] = np.asarray(vlist, np.float32)
                 elif glist:
                     grays[sid] = glist
-                counts[sid] = len(vlist or glist)
+                counts[sid] = len(photo_stems)
 
         with self._lock:
             self.gallery, self.gallery_gray = vectors, grays
@@ -514,17 +530,23 @@ class FaceMatcher:
                 self._lbph.update(
                     np.array([g for lst in grays.values() for g in lst]),
                     np.array([sid for sid, lst in grays.items() for _ in lst]))
-            self.per_person = self._compute_adaptive()
+            self.per_person = self._compute_adaptive(base_vectors)
 
         for st in db.list_students():          # đồng bộ số mẫu với DB
             db.set_sample_count(st["id"], counts.get(st["id"], 0))
 
-    def _compute_adaptive(self) -> dict:
-        """Ngưỡng riêng = trung bình + 2.5 * độ lệch của khoảng cách nội bộ."""
+    def _compute_adaptive(self, gallery=None) -> dict:
+        """Ngưỡng riêng = trung bình + 2.5 * độ lệch của khoảng cách nội bộ.
+
+        `gallery` mặc định là bộ so khớp thật. Khi bộ đó đã được thêm bản lật
+        180° để chống camera gắn ngược, phải truyền bộ mẫu GỐC vào đây: trộn
+        hai chiều vào cùng một phép tính sẽ làm ngưỡng bị nới lên mức tối đa.
+        """
         if not self.adaptive or self.metric != "cosine":
             return {}
+        src = self.gallery if gallery is None else gallery
         out = {}
-        for sid, mat in self.gallery.items():
+        for sid, mat in src.items():
             if len(mat) < 4:
                 continue
             n = len(mat)
@@ -534,7 +556,12 @@ class FaceMatcher:
             if d.size < 6:
                 continue
             thr = float(d.mean() + 2.5 * d.std())
-            out[sid] = float(np.clip(thr, self.threshold * 0.75, self.threshold))
+            # Sàn 0.9*ngưỡng: các mẫu chụp cùng buổi gần như trùng nhau nên
+            # công thức trên có thể ra ~0.1; trong khi mặt thật lúc nhận diện
+            # (khác ánh sáng/góc, hoặc bản lật 180° của camera gắn ngược) thường
+            # cách 0.25-0.40 -> bị từ chối oan. Người khác vẫn cách >=0.8 nên
+            # nới sàn này không làm tăng nguy cơ nhận nhầm.
+            out[sid] = float(np.clip(thr, self.threshold * 0.9, self.threshold))
         return out
 
     def threshold_for(self, sid) -> float:
@@ -564,6 +591,11 @@ class FaceMatcher:
         if mat is None or not len(mat) or emb is None:
             return 1.0
         return float(np.min(1.0 - mat @ emb))
+
+    def has_samples(self, sid) -> bool:
+        """`sid` đã có ít nhất 1 mẫu trong gallery chưa."""
+        with self._lock:
+            return int(self.sample_counts.get(int(sid), 0)) > 0
 
     def match_gray(self, gray):
         """Đường LBPH: trả (sid, khoảng_cách)."""
@@ -819,6 +851,7 @@ class FaceEngine:
         self.cfg.update({k: v for k, v in overrides.items() if k in DEFAULTS})
         self.detector = FaceDetector(self.cfg["detect_score"], self.cfg["min_face_size"])
         self.matcher = FaceMatcher(float(threshold), self.cfg["adaptive_threshold"])
+        self.sample_lock = threading.RLock()  # tuần tự ghi ảnh và nạp lại thư viện
         self.tracker = FaceTracker(self.cfg)
         self.cfg["match_threshold"] = self.matcher.threshold
         self.frame_no = 0
@@ -840,7 +873,7 @@ class FaceEngine:
                   f"{self.matcher.metric} -> doi sang {new:g}")
         self.matcher.threshold = new
         self.cfg["match_threshold"] = new
-        self.matcher.retrain()      # ngưỡng riêng từng người phụ thuộc ngưỡng toàn cục
+        self.retrain()      # ngưỡng riêng từng người phụ thuộc ngưỡng toàn cục
 
     @property
     def trained(self) -> bool:
@@ -879,7 +912,7 @@ class FaceEngine:
                 self.tracker.set_backend(new)
             changed.append(key)
         if need_retrain:
-            self.matcher.retrain()
+            self.retrain()
         return changed
 
     @staticmethod
@@ -1106,13 +1139,47 @@ class FaceEngine:
                 }))
         return results
 
+    def _rotated_ranking(self, frame, det):
+        """Xếp hạng lại bằng các bản xoay 90/180/270 của khuôn mặt.
+
+        SFace rất nhạy chiều ảnh: mặt lộn ngược cách mặt thẳng ~1.0 — bằng mức
+        "người khác" (đo trên máy này: 0.95-1.01). Vì vậy camera gắn ngược, hoặc
+        thư viện mẫu lỡ chứa ảnh lộn chiều, sẽ không bao giờ khớp. Hàm này chỉ
+        chạy ở nhánh KHÔNG khớp nên không ảnh hưởng tốc độ lúc bình thường.
+        """
+        if self.matcher.metric != "cosine" or det.landmarks is None:
+            return None
+        aligned = self.matcher.align(frame, det.landmarks)
+        if aligned is None:
+            return None
+        best = None
+        for rot in (cv2.ROTATE_180, cv2.ROTATE_90_CLOCKWISE,
+                    cv2.ROTATE_90_COUNTERCLOCKWISE):
+            ranked = self.matcher.rank_for(self.matcher.embed(cv2.rotate(aligned, rot)))
+            if ranked and (best is None or ranked[0][1] < best[0][1]):
+                best = ranked
+        return best
+
     def _results_from_detections(self, dets, embs, gray, frame=None):
-        per_det = []
+        ranked_by = {}
         for i, d in enumerate(dets):
             ranked = self.matcher.rank_for(embs[i])
             if ranked:
-                per_det.append((i, ranked))
-        chosen = self._resolve_frame(per_det)
+                ranked_by[i] = ranked
+        chosen = self._resolve_frame(sorted(ranked_by.items()))
+
+        # Không khớp ai -> thử xoay mặt. Chỉ khi có ảnh gốc để căn lại khuôn mặt.
+        if frame is not None and len(chosen) < len(dets):
+            added = False
+            for i, d in enumerate(dets):
+                if i in chosen:
+                    continue
+                ranked = self._rotated_ranking(frame, d)
+                if ranked:
+                    ranked_by[i] = ranked
+                    added = True
+            if added:
+                chosen = self._resolve_frame(sorted(ranked_by.items()))
 
         results = []
         for i, d in enumerate(dets):
@@ -1137,6 +1204,16 @@ class FaceEngine:
                 extra["reject"] = reject
                 extra["candidate_id"] = sid
                 extra["candidate_dist"] = round(float(dist), 3) if dist is not None else None
+            # Không khớp vì khoảng cách > ngưỡng: vẫn ghi lại ứng viên gần nhất
+            # để log chẩn đoán biết "gần đúng người nhưng hơi xa" hay "không ai
+            # giống". Không ảnh hưởng điểm danh vì match vẫn = False.
+            elif not match and "candidate_id" not in extra:
+                nearest = ranked_by.get(i)
+                if nearest:
+                    cid, cd = nearest[0]
+                    extra["candidate_id"] = cid
+                    extra["candidate_dist"] = round(float(cd), 3)
+                    extra["reject"] = "distance"
 
             sq = square_box(*d.box, pad=float(self.cfg["square_pad"]))
             results.append(self._pack(
@@ -1230,57 +1307,71 @@ class FaceEngine:
         """Lưu mẫu mặt cho một người từ các khung hình.
 
         - Chọn đúng người cần đăng ký khi ảnh có nhiều mặt (ưu tiên vùng giữa khung).
-        - Bỏ mẫu quá nhỏ, quá mờ, hoặc gần trùng mẫu đã có.
-
-        Trả {"faces": k, "saved": n, "skipped": m}:
-          faces   = số ảnh tìm thấy mặt dùng được
-          saved   = số mẫu mới đã lưu
-          skipped = số ảnh bị bỏ (không có mặt / quá mờ / trùng mẫu cũ)
-        `faces > 0` mà `saved == 0` nghĩa là ảnh OK nhưng trùng mẫu đã có.
+        - Bỏ mẫu quá nhỏ, quá mờ, hoặc gần trùng mẫu cũ hay mẫu vừa lưu.
+        - Trả số ảnh đã lưu, số ảnh có mặt dùng được và lý do các ảnh bị bỏ.
         """
+        with self.sample_lock:
+            return self._add_samples(student_id, frames, face_index)
+
+    def _add_samples(self, student_id, frames, face_index):
         sid = int(student_id)
         folder = db.FACE_DIR / str(sid)
         folder.mkdir(parents=True, exist_ok=True)
         dedup, blur_min = float(self.cfg["sample_dedup"]), float(self.cfg["blur_min"])
         flip = bool(self.cfg["augment_flip"])
-        saved = skipped = faces = 0
+        saved = unusable = duplicates = write_failed = 0
+        batch_vectors = []
+        # Giữ index tăng dần ngay cả khi clean_gallery đã chuyển vài file đi.
+        stems = (p.stem.removesuffix("_flip") for p in folder.glob("*.jpg"))
+        next_index = max((int(stem) for stem in stems if stem.isdecimal()), default=-1) + 1
 
         for frame in frames:
-            if frame is None:
+            if frame is None or frame.size == 0:
+                unusable += 1
                 continue
             frame = np.ascontiguousarray(frame)
             cands = self._candidate_faces(frame)
             if not cands:
-                skipped += 1
+                unusable += 1
                 continue
             idx = int(face_index) if face_index is not None else 0
             det = cands[idx][1] if 0 <= idx < len(cands) else cands[0][1]
 
             sample = self._aligned_sample(frame, det)
-            if sample is None:
-                skipped += 1
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            if sample is None or self._blur_of(gray, det.box) < blur_min:
+                unusable += 1
                 continue
-            if self._blur_of(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), det.box) < blur_min:
-                skipped += 1
-                continue
-            faces += 1                       # đã thấy mặt dùng được trong ảnh này
             emb = self.matcher.embed(sample)
-            if emb is not None and dedup > 0 \
-                    and self.matcher.dedup_distance(sid, emb) < dedup:
-                skipped += 1                      # gần như trùng mẫu cũ
+            if emb is not None and dedup > 0 and (
+                self.matcher.dedup_distance(sid, emb) < dedup
+                or any(1.0 - float(previous @ emb) < dedup for previous in batch_vectors)
+            ):
+                duplicates += 1
                 continue
-            # Tìm index lớn nhất hiện có để tránh ghi đè khi có gap (do clean_gallery di chuyển file)
-            existing = [int(f.stem[:3]) for f in folder.glob("*.jpg") if f.stem[:3].isdigit()]
-            idx = (max(existing) + 1) if existing else 0
-            if not cv2.imwrite(str(folder / f"{idx:03d}.jpg"), sample):
+            stem = f"{next_index:03d}"
+            try:
+                written = cv2.imwrite(str(folder / f"{stem}.jpg"), sample)
+            except cv2.error:
+                written = False
+            if not written:
+                write_failed += 1
                 continue
             if flip:
-                cv2.imwrite(str(folder / f"{idx:03d}_flip.jpg"), cv2.flip(sample, 1))
+                try:
+                    cv2.imwrite(str(folder / f"{stem}_flip.jpg"), cv2.flip(sample, 1))
+                except cv2.error:
+                    pass  # Mẫu gốc đã lưu; bản lật chỉ để bổ sung.
+            if emb is not None:
+                batch_vectors.append(emb)
             saved += 1
+            next_index += 1
 
         if saved:
             self.retrain()
-        return {"faces": faces, "saved": saved, "skipped": skipped}
+        return {"faces": saved + duplicates + write_failed, "saved": saved,
+                "skipped": unusable + duplicates + write_failed, "unusable": unusable,
+                "duplicates": duplicates, "write_failed": write_failed}
 
     def diagnose_sample(self, frame) -> dict:
         """Vì sao ảnh này không dùng làm mẫu được — CHỈ gọi khi đăng ký thất bại.
@@ -1313,7 +1404,8 @@ class FaceEngine:
         return info
 
     def retrain(self):
-        self.matcher.retrain()
+        with self.sample_lock:
+            self.matcher.retrain()
 
 
 def frame_slice(gray, box):

@@ -39,7 +39,8 @@ import cv2
 import numpy as np
 import requests
 from dotenv import load_dotenv
-from flask import Flask, Response, jsonify, redirect, render_template, request, session, url_for
+from flask import (Flask, Response, current_app, flash, jsonify, redirect,
+                   render_template, request, session, url_for)
 from urllib.parse import urlsplit
 from werkzeug.exceptions import HTTPException
 from werkzeug.serving import make_server
@@ -758,9 +759,11 @@ def decode_image(payload):
 
 
 FILE_FIELDS = ("images", "image", "file", "frame", "upload", "capture")
+SAMPLE_UPLOAD_LIMIT = 8
+RECOMMENDED_SAMPLE_COUNT = 4
 
 
-def collect_images(limit: int = 8):
+def collect_images(limit: int = SAMPLE_UPLOAD_LIMIT, *, reject_excess=False):
     """Lấy danh sách ảnh từ multipart (files) hoặc JSON (images/base64).
 
     Chấp nhận mọi kiểu gửi phổ biến:
@@ -771,43 +774,15 @@ def collect_images(limit: int = 8):
       - application/json            -> {"images": [b64, ...]}
       - form-urlencoded             -> request.form
 
-    Trả (images, payload). payload["_sent"] / payload["_undecodable"] cho biết
-    người dùng gửi mấy ảnh và mấy ảnh không giải mã được -> báo lỗi chính xác
-    thay vì "Chưa có ảnh khuôn mặt" khi thực ra họ đã chọn ảnh.
+    Trả (images, payload) kèm số ảnh gửi và số ảnh không giải mã được.
+    Khi đăng ký, từ chối cả lượt vượt giới hạn trước khi giải mã.
     """
-    images = []
-    sent = 0
-    failed = 0
-    payload = {}
-
-    if request.files:
-        # Giải mã ngay từng file rồi bỏ bytes thô: body multipart đã được
-        # Werkzeug ghi ra đĩa tạm, giữ thêm list bytes nữa là phí RAM.
-        for key in FILE_FIELDS:
-            for f in request.files.getlist(key):
-                if not f:
-                    continue
-                sent += 1
-                if len(images) >= limit:
-                    continue        # vẫn đếm để báo lỗi, nhưng không giải mã
-                try:
-                    blob = f.read()
-                except Exception:  # noqa: BLE001
-                    failed += 1
-                    continue
-                img = decode_image(blob)
-                del blob
-                if img is None:
-                    failed += 1
-                    continue
-                images.append(img)
-        payload = request.form.to_dict() if request.form else {}
+    multipart = bool(request.files)
+    if multipart:
+        items = [f for key in FILE_FIELDS for f in request.files.getlist(key) if f]
+        payload = request.form.to_dict()
     else:
-        # không có file -> thử JSON, rồi tới form-urlencoded
-        if request.is_json:
-            payload = request.get_json(silent=True) or {}
-        elif request.form:
-            payload = request.form.to_dict()
+        payload = request.get_json(silent=True) if request.is_json else request.form.to_dict()
         if not isinstance(payload, dict):
             payload = {}
         items = []
@@ -826,24 +801,39 @@ def collect_images(limit: int = 8):
             items = [items]
         elif not isinstance(items, (list, tuple)):
             items = []
-        items = list(items[:limit])
-        sent = len(items)
-        for blob in items:
-            img = decode_image(blob)
-            if img is None:
-                failed += 1
-                continue
-            images.append(img)
 
-    payload = dict(payload) if isinstance(payload, dict) else {}
-    payload["_sent"] = sent
-    payload["_undecodable"] = failed
+    payload = dict(payload)
+    payload["_sent"] = len(items)
+    payload["_undecodable"] = 0
+    images = []
+    if reject_excess and len(items) > limit:
+        return images, payload
+
+    # Với multipart, đọc từng file (Werkzeug có thể đã ghi ra đĩa tạm).
+    # Luồng nhận diện ảnh đơn vẫn lấy file đầu tiên đọc được.
+    selected = items if multipart else items[:limit]
+    for item in selected:
+        if len(images) >= limit:
+            break
+        if multipart:
+            try:
+                item = item.read()
+            except Exception:  # noqa: BLE001
+                item = None
+        img = decode_image(item)
+        if img is None:
+            payload["_undecodable"] += 1
+        else:
+            images.append(img)
     return images, payload
 
 
 def _no_image_reason(data):
     """Vì sao không có ảnh nào dùng được — nói rõ định dạng/hướng khắc phục."""
     sent = int(data.get("_sent") or 0) if isinstance(data, dict) else 0
+    if sent > SAMPLE_UPLOAD_LIMIT:
+        return (f"Mỗi lần tối đa {SAMPLE_UPLOAD_LIMIT} ảnh (đã gửi {sent} ảnh). "
+                "Hãy chia ảnh thành nhiều lượt và dùng Thêm mẫu để bổ sung.")
     if sent <= 0:
         return "Chưa có ảnh khuôn mặt — hãy chọn ảnh tải lên"
     msg = (
@@ -1229,11 +1219,44 @@ def _sample_hint(diag: dict) -> str:
     return "mặt chưa đủ rõ để lấy mẫu — thử ảnh khác gần hơn và sáng hơn"
 
 
+def _sample_upload_response(data, images, out, student, **fields):
+    upload = {"received": data["_sent"], "saved": out["saved"],
+              "unreadable": data["_undecodable"], "unusable": out["unusable"],
+              "duplicates": out["duplicates"], "write_failed": out["write_failed"]}
+    result = {"upload": upload, "skipped": out["skipped"]}
+    note = f"Đã lưu {upload['saved']}/{upload['received']} ảnh."
+    reasons = {"unreadable": "không đọc được", "unusable": "không đủ rõ để lấy mẫu",
+               "duplicates": "gần trùng", "write_failed": "không ghi được trên máy chủ"}
+    rejected = [f"{upload[key]} ảnh {label}" for key, label in reasons.items() if upload[key]]
+    if rejected:
+        note += " Bỏ qua: " + ", ".join(rejected) + "."
+
+    if not out["saved"]:
+        if out["write_failed"]:
+            return jsonify(ok=False, error=note + " Hãy thử tải lên lại.", **result), 500
+        if not out["duplicates"]:
+            hint = _sample_hint(engine.diagnose_sample(images[0]))
+            return jsonify(ok=False, error=f"{note} Ảnh đầu tiên đọc được: {hint}.", **result), 422
+        if student is None:
+            return jsonify(ok=False, error=note + " Hãy chọn ảnh khác.", **result), 422
+
+    total = student["samples"]
+    note += f" Tổng cộng: {total} ảnh mẫu."
+    if total < RECOMMENDED_SAMPLE_COUNT:
+        note += (f" Nên bổ sung {RECOMMENDED_SAMPLE_COUNT - total} ảnh chụp ở góc, "
+                 "khoảng cách hoặc ánh sáng khác.")
+    elif not out["saved"]:
+        note += " Hãy chọn ảnh ở góc hoặc khoảng cách khác."
+    if out["saved"] and data.get("show_feedback") == "1":
+        flash(note, "face-upload")
+    return jsonify(ok=True, student=student, note=note, **result, **fields)
+
+
 @portal.post("/api/students")
 @auth.require_teacher
 def api_create_student():
     """Đăng ký học sinh mới — CHỈ bằng upload ảnh (không chụp tại camera)."""
-    images, data = collect_images(limit=8)
+    images, data = collect_images(SAMPLE_UPLOAD_LIMIT, reject_excess=True)
     full_name = (data.get("full_name") or "").strip()
     date_of_birth = normalize_date(data.get("date_of_birth"))
     class_name = db.normalize_class(data.get("class_name") or "")
@@ -1249,31 +1272,20 @@ def api_create_student():
     if not images:
         return err(_no_image_reason(data))
 
-    student_id = db.create_student(full_name, date_of_birth, class_name)
-    out = engine.add_samples(student_id, images)
-    if out["saved"] == 0:
-        db.delete_student(student_id)
-        if out["faces"]:
-            return err(
-                f"{len(images)} ảnh đã gửi đều trùng với mẫu của người này — "
-                "hãy thêm ảnh ở góc nghiêng hoặc khoảng cách khác",
-                422,
-            )
-        hint = _sample_hint(engine.diagnose_sample(images[0])) if images else ""
-        return err(
-            f"Không dùng được {len(images)} ảnh đã gửi ({hint})",
-            422,
-        )
-    reset_identity_state()
-    return jsonify(
-        {
-            "ok": True,
-            "id": student_id,
-            "samples": out["saved"],
-            "skipped": out["skipped"],
-            "student": db.get_student(student_id),
-        }
-    )
+    with engine.sample_lock:
+        student_id = db.create_student(full_name, date_of_birth, class_name)
+        try:
+            out = engine.add_samples(student_id, images)
+        except Exception:
+            db.delete_student(student_id)
+            raise
+        if out["saved"]:
+            reset_identity_state()
+            student = db.get_student(student_id)
+        else:
+            db.delete_student(student_id)
+            student = None
+    return _sample_upload_response(data, images, out, student, id=student_id, samples=out["saved"])
 
 
 @portal.get("/api/students/<int:sid>")
@@ -1312,15 +1324,16 @@ def api_update_student(sid):
 @portal.delete("/api/students/<int:sid>")
 @auth.require_teacher
 def api_delete_student(sid):
-    st = db.get_student(sid)
-    if not st:
-        return err("Không tồn tại", 404)
-    if not auth.can_see_class(st.get("class_name") or ""):
-        return auth.deny_json("Không có quyền xoá học sinh này", 403)
-    if not db.delete_student(sid):
-        return err("Không tồn tại", 404)
-    engine.retrain()
-    reset_identity_state()
+    with engine.sample_lock:
+        st = db.get_student(sid)
+        if not st:
+            return err("Không tồn tại", 404)
+        if not auth.can_see_class(st.get("class_name") or ""):
+            return auth.deny_json("Không có quyền xoá học sinh này", 403)
+        if not db.delete_student(sid):
+            return err("Không tồn tại", 404)
+        engine.retrain()
+        reset_identity_state()
     return jsonify({"ok": True})
 
 
@@ -1332,45 +1345,34 @@ def api_add_samples(sid):
         return err("Không tồn tại", 404)
     if not auth.can_see_class(st.get("class_name") or ""):
         return auth.deny_json("Không có quyền sửa học sinh này", 403)
-    images, data = collect_images(limit=8)
+    images, data = collect_images(SAMPLE_UPLOAD_LIMIT, reject_excess=True)
     if not images:
         return err(_no_image_reason(data))
-    out = engine.add_samples(sid, images)
-    if out["saved"] == 0:
-        if out["faces"]:
-            return jsonify(
-                {
-                    "ok": True,
-                    "added": 0,
-                    "skipped": out["skipped"],
-                    "note": "Ảnh gần như trùng với mẫu đã có — hãy thêm ảnh ở "
-                            "góc nghiêng hoặc khoảng cách khác",
-                    "student": db.get_student(sid),
-                }
-            )
-        hint = _sample_hint(engine.diagnose_sample(images[0])) if images else ""
-        return err(
-            f"Không dùng được {len(images)} ảnh đã gửi ({hint})",
-            422,
-        )
-    reset_identity_state()
-    return jsonify(
-        {"ok": True, "added": out["saved"], "skipped": out["skipped"],
-         "student": db.get_student(sid)}
-    )
+    with engine.sample_lock:
+        st = db.get_student(sid)
+        if not st:
+            return err("Không tồn tại", 404)
+        if not auth.can_see_class(st.get("class_name") or ""):
+            return auth.deny_json("Không có quyền sửa học sinh này", 403)
+        out = engine.add_samples(sid, images)
+        if out["saved"]:
+            reset_identity_state()
+        student = db.get_student(sid)
+    return _sample_upload_response(data, images, out, student, added=out["saved"])
 
 
 @portal.post("/api/students/<int:sid>/reset-face")
 @auth.require_teacher
 def api_reset_face(sid):
     """Xoá mẫu khuôn mặt cũ để đăng ký lại bằng upload."""
-    st = db.get_student(sid)
-    if not st:
-        return err("Không tồn tại", 404)
-    if not auth.can_see_class(st.get("class_name") or ""):
-        return auth.deny_json("Không có quyền sửa học sinh này", 403)
-    reset_student_face(sid)
-    return jsonify({"ok": True, "student": db.get_student(sid)})
+    with engine.sample_lock:
+        st = db.get_student(sid)
+        if not st:
+            return err("Không tồn tại", 404)
+        if not auth.can_see_class(st.get("class_name") or ""):
+            return auth.deny_json("Không có quyền sửa học sinh này", 403)
+        reset_student_face(sid)
+        return jsonify({"ok": True, "student": db.get_student(sid)})
 
 
 # recognize
@@ -2007,6 +2009,8 @@ def quan_ly():
 
     ctx = {"role": role, "tabs": tabs, "tab": tab, "me": auth.current_teacher(),
            "today": db.today_str(), "role_label": auth.ROLE_LABELS.get(role, ""),
+           "sample_upload_limit": SAMPLE_UPLOAD_LIMIT,
+           "recommended_sample_count": RECOMMENDED_SAMPLE_COUNT,
            # `month` luôn có mặt để thanh tab giữ nguyên tháng đang xem khi chuyển tab
            "month": (request.args.get("month") or "").strip()
            or datetime.now().strftime("%Y-%m")}

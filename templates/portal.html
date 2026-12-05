@@ -13,6 +13,14 @@
 {% set cls_dict = (classes | map(attribute='name') | list | tojson) if tab == 'lop' else '[]' %}
 {% set cls_all = (classes | map(attribute='name') | list | tojson) if tab == 'giao-vien' else '[]' %}
 
+{% block flash %}
+{% if tab == 'dang-ky' %}
+  {% for message in get_flashed_messages(category_filter=['face-upload']) %}
+    <div class="panel" role="status">{{ message }}</div>
+  {% endfor %}
+{% endif %}
+{% endblock %}
+
 {% block content %}
 
 <div class="page-head">
@@ -86,8 +94,9 @@
 <div class="grid g2">
   <section class="panel" aria-label="Đăng ký học sinh mới">
     <h2>Đăng ký học sinh mới</h2>
-    <p class="panel-sub">Tải ảnh khuôn mặt lên (không chụp tại camera). Nên có 4–8 ảnh
-      khác nhau: chính diện, hơi nghiêng, gần và xa — nhận diện sẽ đúng hơn.</p>
+    <p class="panel-sub">Tải ảnh khuôn mặt lên (không chụp tại camera). Nên có
+      {{ recommended_sample_count }}–{{ sample_upload_limit }} ảnh rõ của cùng học sinh:
+      chính diện, hơi nghiêng và ở khoảng cách, ánh sáng tương tự lúc điểm danh.</p>
     <form id="regForm">
       <div class="field">
         <label for="regName">Họ và tên</label>
@@ -131,13 +140,18 @@
     {% if students %}
     <div class="tablewrap scroll">
       <table>
-        <thead><tr><th>Họ và tên</th><th>Lớp</th><th class="num">Mẫu</th><th class="num">Đã đi học</th><th>Thao tác</th></tr></thead>
+        <thead><tr><th>Họ và tên</th><th>Lớp</th><th class="num">Ảnh mẫu</th><th class="num">Đã đi học</th><th>Thao tác</th></tr></thead>
         <tbody>
         {% for s in students %}
           <tr>
             <td><b>{{ s.full_name }}</b><div class="muted">ID {{ s.id }} · {{ s.date_of_birth }}</div></td>
             <td><span class="badge info">{{ s.class_name }}</span></td>
-            <td class="num">{% if s.samples > 0 %}<span class="at yes">{{ s.samples }}</span>{% else %}<span class="at no">0</span>{% endif %}</td>
+            <td class="num">
+              <span class="at {{ 'yes' if s.samples >= recommended_sample_count else 'none' }}">{{ s.samples }}</span>
+              {% if s.samples < recommended_sample_count %}
+              <div class="muted">Nên thêm {{ recommended_sample_count - s.samples }} ảnh</div>
+              {% endif %}
+            </td>
             <td class="num">{% if s.days_present %}<b>{{ s.days_present }}</b> <span class="muted">ngày</span>{% else %}<span class="muted">—</span>{% endif %}</td>
             <td>
               <div class="row">
@@ -730,7 +744,7 @@
       <h3 id="faceTitle">Thêm mẫu khuôn mặt</h3>
       <button type="button" class="ghost sm" data-close="mFace">Đóng</button>
     </div>
-    <p class="sub" id="faceSub">Tải ảnh lên để bổ sung mẫu cho học sinh này (tối đa 8 ảnh/lần).</p>
+    <p class="sub">Bổ sung ảnh khác góc hoặc ánh sáng (tối đa {{ sample_upload_limit }} ảnh/lần).</p>
     <div class="field">
       <label for="faceFile">Ảnh mới</label>
       <input type="file" id="faceFile" accept="image/*,.heic,.heif" multiple>
@@ -890,6 +904,7 @@ var CLS = {{ cls_names }};
 var CLSS = {{ cls_dict }};
 var CLOS = {{ cls_all }};
 var TODAY = {{ today | tojson }};
+var SAMPLE_UPLOAD_LIMIT = {{ sample_upload_limit | tojson }};
 
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
@@ -941,6 +956,7 @@ Array.prototype.forEach.call(document.querySelectorAll('[data-close]'), function
      giải mã bằng Pillow + pillow-heif (không cần convert bằng ffmpeg). */
 function uploadImages(url, files, fields) {
   var fd = new FormData();
+  fd.append('show_feedback', '1');
   Object.keys(fields || {}).forEach(function (k) {
     var v = fields[k];
     if (v !== undefined && v !== null) fd.append(k, v);
@@ -980,18 +996,20 @@ if ($('regForm')) {
     var dob = $('regDob').value;
     var cls = $('regCls').value;
     var files = $('regFile').files;
+    var submit = this.querySelector('button[type="submit"]');
     if (!name) { toast('Nhập họ và tên', true); return; }
     if (!dob) { toast('Nhập ngày sinh', true); return; }
     if (!files.length) { toast('Chọn ảnh khuôn mặt tải lên', true); return; }
-    if (files.length > 8) { toast('Mỗi lần tối đa 8 ảnh', true); return; }
-    $('regMsg').textContent = 'Đang đăng ký...';
+    if (files.length > SAMPLE_UPLOAD_LIMIT) { toast('Mỗi lần tối đa ' + SAMPLE_UPLOAD_LIMIT + ' ảnh', true); return; }
+    submit.disabled = true;
+    $('regMsg').textContent = 'Đang xử lý ' + files.length + ' ảnh...';
     uploadImages('/api/students', files, {
       full_name: name, date_of_birth: dob, class_name: cls
-    }).then(function (d) {
-      toast('Đã đăng ký ' + name + ' với ' + d.samples + ' mẫu khuôn mặt', false);
-      setTimeout(function () { location.reload(); }, 700);
+    }).then(function () {
+      location.reload();
     }).catch(function (err) {
       $('regMsg').textContent = 'Không đăng ký được: ' + err.message;
+      submit.disabled = false;
     });
   });
 }
@@ -1012,17 +1030,21 @@ if ($('faceAdd')) {
   $('faceAdd').addEventListener('click', function () {
     var files = $('faceFile').files;
     if (!files.length) { toast('Chọn ảnh trước', true); return; }
-    if (files.length > 8) { toast('Mỗi lần tối đa 8 ảnh', true); return; }
-    $('faceMsg').textContent = 'Đang tải lên...';
+    if (files.length > SAMPLE_UPLOAD_LIMIT) { toast('Mỗi lần tối đa ' + SAMPLE_UPLOAD_LIMIT + ' ảnh', true); return; }
+    $('faceAdd').disabled = true;
+    $('faceReset').disabled = true;
+    $('faceMsg').textContent = 'Đang xử lý ' + files.length + ' ảnh...';
     uploadImages('/api/students/' + faceId + '/samples', files).then(function (d) {
       if (d.added === 0) {
-        $('faceMsg').textContent = d.note || 'Không thêm được mẫu nào.';
+        $('faceMsg').textContent = d.note;
       } else {
-        toast('Đã thêm ' + d.added + ' mẫu cho ' + faceName, false);
-        setTimeout(function () { location.reload(); }, 700);
+        location.reload();
       }
     }).catch(function (err) {
       $('faceMsg').textContent = 'Không thêm được: ' + err.message;
+    }).finally(function () {
+      $('faceAdd').disabled = false;
+      $('faceReset').disabled = false;
     });
   });
 }

@@ -158,6 +158,33 @@ print("   ", {k: res[0][k] for k in ("full_name", "confidence", "score", "match"
 res_b, _ = eng.process(B, draw=False, track=False)
 check("nhận đúng người B", res_b and res_b[0]["full_name"] == "Tran Thi Bich", res_b)
 
+print("\n=== 4b. Camera/mẫu bị lộn 180° vẫn nhận diện ===")
+# Trước đây thư viện chỉ có mặt xuôi: mặt lộn ngược cách mặt xuôi ~1.0 (bằng
+# người khác) nên không bao giờ khớp. Engine nay thêm bản lật 180° vào bộ so
+# khớp, nên cả ảnh đơn và đường tracking đều phải nhận ra.
+rot_a = cv2.rotate(A, cv2.ROTATE_180)
+saved_frame_no = eng.frame_no          # 4b không được làm lệch pha detect/feature của test sau
+res, _ = eng.process(rot_a, draw=False, track=False)
+check("mặt lộn 180° (không tracking) vẫn nhận đúng A",
+      bool(res) and res[0]["full_name"] == "Nguyen Van An", res)
+eng.reset_tracker()
+seq_rot = []
+for k in range(6):
+    r, _ = eng.process(rot_a, draw=False, track=True)
+    seq_rot.append(r)
+    for t in eng.tracker.tracks:
+        ranked = eng.matcher.rank_for(t.emb) if t.emb is not None else []
+        print(f"   frame {k}: emb={t.emb is not None} "
+              f"rank={[(s, round(d, 3)) for s, d in ranked[:2]]} "
+              f"label={t.label}/{t.label_hits} alt={t.alt_label}/{t.alt_hits}")
+last_rot = seq_rot[-1]
+print("   tracking 6 khung lộn 180°:",
+      [(r["full_name"], r["confirming"], r["match"]) for r in last_rot])
+check("tracking: mặt lộn 180° vẫn chốt đúng tên A",
+      any(r["full_name"] == "Nguyen Van An" for r in last_rot), last_rot)
+eng.reset_tracker()
+eng.frame_no = saved_frame_no
+
 print("\n=== 5. CHỐNG NHẦM: 2 người trong cùng khung ===")
 res, _ = eng.process(multi, draw=False, track=False)
 names = sorted(r["full_name"] for r in res if r["match"])

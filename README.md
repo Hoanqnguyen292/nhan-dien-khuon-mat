@@ -239,10 +239,15 @@ của vai trò đang đăng nhập.
 
 ####  Đăng ký khuôn mặt (upload ảnh — không chụp camera)
 
-- Chọn lớp, nhập **họ tên + ngày sinh**, **chọn 1–8 ảnh** có sẵn (jpg/png) → **Đăng ký**.
+- Chọn lớp, nhập **họ tên + ngày sinh**, chọn **tối đa 8 ảnh mỗi lượt** → **Đăng ký**.
+  Nên có ít nhất **4 ảnh rõ**: chính diện, hơi nghiêng, với khoảng cách và ánh sáng
+  tương tự lúc điểm danh qua ESP32-CAM.
 - Danh sách bên phải: tìm theo tên/lớp, **Thêm mẫu** (upload thêm ảnh), **Sửa**
   (tên/ngày sinh/lớp), **Xoá mẫu mặt** (đăng ký lại từ đầu, không mất lịch sử điểm
   danh), **Xoá học sinh**.
+- Sau khi tải lên, trang hiển thị số ảnh đã lưu trên số ảnh đã gửi và lý do ảnh
+  bị bỏ. Cột **Ảnh mẫu** đếm ảnh tải lên đã dùng được; các bản lật tự tạo dùng
+  khi so khớp và không tính thêm vào số ảnh. Dùng **Thêm mẫu** khi cột này gợi ý bổ sung.
 - **Chỉ nên đăng ký một người trong mỗi ảnh.** Ảnh có nhiều mặt sẽ bị từ chối hoặc
   lấy mặt lớn nhất.
 

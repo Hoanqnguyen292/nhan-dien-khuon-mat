@@ -208,6 +208,9 @@ def main():
     sid = d.get("id")
     check("Thông tin đúng", d.get("student", {}).get("date_of_birth") == "2005-03-12", str(d))
 
+    r = admin.post(f"{PORTAL}/api/students", json={**payload, "images": [b64(A[0])] * 9})
+    check("Đăng ký quá 8 ảnh thì báo lỗi thay vì cắt bớt", r.status_code == 400, r.text)
+
     r = admin.post(f"{PORTAL}/api/students", json={
         "full_name": "", "date_of_birth": "x", "class_name": "10A1", "images": [b64(FACE_A)]})
     check("Từ chối thiếu họ tên", r.status_code == 400, str(r.status_code))
@@ -256,12 +259,27 @@ def main():
     check("Ảnh trùng mẫu cũ -> không lưu nhưng KHÔNG báo lỗi",
           r.ok and r.json().get("added") == 0, r.text)
 
+    r = admin.post(f"{PORTAL}/api/students/{sid}/samples",
+                   files=[("images", ("a.jpg", A[0], "image/jpeg"))] * 9)
+    check("Thêm quá 8 ảnh multipart thì báo lỗi", r.status_code == 400, r.text)
+
     r = admin.post(f"{PORTAL}/api/students",
                    data={"full_name": "Test MB", "date_of_birth": "2005-01-01",
-                         "class_name": "9A"},
-                   files=[("images", ("b.jpg", B[0], "image/jpeg"))])
-    check("Đăng ký (multipart form)", r.ok and r.json().get("samples", 0) >= 1, r.text)
-    sid_b = r.json().get("id")
+                         "class_name": "9A", "show_feedback": "1"},
+                   files=[("images", ("b.jpg", B[0], "image/jpeg")),
+                          ("images", ("duplicate.jpg", B[0], "image/jpeg")),
+                          ("images", ("blank.jpg", blank, "image/jpeg")),
+                          ("images", ("invalid.jpg", b"not an image", "image/jpeg"))])
+    d = r.json()
+    check("Đăng ký multipart: chỉ 1 ảnh hợp lệ, không đếm bản lật vào tổng",
+          r.ok and d.get("samples") == d.get("student", {}).get("samples") == 1, r.text)
+    check("Phân biệt ảnh trùng trong lượt, ảnh không có mặt, ảnh không đọc được",
+          d.get("upload") == {"received": 4, "saved": 1, "duplicates": 1, "unusable": 1,
+                              "unreadable": 1, "write_failed": 0}, r.text)
+    sid_b = d.get("id")
+    r = admin.get(f"{PORTAL}/quan-ly?tab=dang-ky&q=Test+MB")
+    check("Kết quả tải ảnh và gợi ý bổ sung hiện trên trang đăng ký sau khi tải lại",
+          r.ok and "Đã lưu 1/4 ảnh" in r.text and "Nên thêm 3 ảnh" in r.text, r.status_code)
 
     r = admin.get(f"{PORTAL}/api/students")
     check("Danh sách có 2 người (sau khi thêm 2)",
