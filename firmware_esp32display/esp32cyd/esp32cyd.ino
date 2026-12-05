@@ -1,6 +1,5 @@
 /* ===========================================================================
  *  ESP32-2432S028R (CYD) - MAN HINH CAN MAT + KET QUA DIEM DANH
- *  Firmware: 2026-10-29-cyd6 (giao dien da sap xep lai)
  * ===========================================================================
  *
  *  Vai tro:
@@ -45,9 +44,11 @@
 #include <WiFiUdp.h>
 #include <HTTPClient.h>
 #include <esp_heap_caps.h>
+#include <errno.h>
+#include <lwip/sockets.h>
 
 // ============================== CAU HINH ====================================
-#define FW_VERSION        "2026-11-01-cyd14"
+#define FW_VERSION        "2026-12-02-cyd15"
 
 #define CYD_SELFTEST      1    // 1 = tu chay self-test luc boot (~2.5s)
 
@@ -60,7 +61,11 @@
 #define CAM_STREAM_PORT   81
 
 #define RESULT_POLL_MS    500      // doc /result (du phong neu UDP bi chan)
+#define RESULT_UDP_GRACE_MS 5500   // chi poll luc quet neu UDP khong con cap nhat
 #define STREAM_RETRY_MS   400      // thu lai stream NHANH khi dang quet
+#define STREAM_TIMEOUT_MS 7000     // header hoac JPEG tiep theo co the den cham khi quet
+#define STREAM_GAP_MS     2000     // bao cho hinh, giu ket noi va khung cuoi
+#define STREAM_READ_BUDGET 8192    // so byte toi da moi vong loop
 // Vong lap quet cua ESP32-CAM bi chan ~2-5s moi frame (cho server nhan dien
 // tra loi), nen thong bao UDP chi den moi ~2-5s -> fail-safe phai > 5s.
 #define SCAN_NOTIFY_MS    9000     // khong tin hieu quet 9s -> ket thuc (fail-safe)
@@ -135,37 +140,56 @@ static bool resultHttpOpen = false;
 static bool manualPaused = false;   // tam dung xem truc tiep (lenh /live off)
 static bool forcedScan = false;     // /scan: ep quet de test, khong tu het sau 4s
 static bool scanning = false;       // ESP32-CAM dang quet 15s
+static bool scanNotifiedByUdp = false;
+static uint32_t lastScanUdpMs = 0;
 static uint32_t scanStartMs = 0;
 static uint32_t scanEndMs = 0;
 static uint32_t lastScanNotifyMs = 0;  // lan cuoi nhan tin hieu "dang quet" (UDP hoac /result)
 static bool standbyShown = false;   // da ve trang standby khi nghi
 
 static bool lastFrameValid = false;
+static bool waitingForFrame = false;
 static bool idleDirty = true;
 static bool wifiDown = false;
 
 static uint32_t lastResultPoll = 0;
+static uint32_t lastResultRequestMs = 0;
 static uint32_t lastRetry = 0;
 static uint32_t lastDiscovery = 0;
 static uint32_t lastWifiTry = 0;
 static uint32_t lastFpsMs = 0;
 static uint32_t lastStatsMs = 0;
 static uint32_t lastScanOverlayMs = 0;
+static uint32_t lastFrameMs = 0;
 
-static uint32_t framesThisSec = 0;
+static uint32_t framesInWindow = 0;
 static uint32_t framesTotal = 0;
-static uint32_t fps = 0;
+static float fps = 0.0f;
+static uint32_t lastReadMs = 0;
 static uint32_t lastDecodeMs = 0;
 static size_t lastFrameBytes = 0;
 
 // Bo dem JPEG (cap phat 1 lan luc boot)
 static uint8_t *jpegBuf = nullptr;
 static size_t jpegCap = 0;
+static size_t bufferedFrameBytes = 0;
 
-// Trang thai doc MJPEG chunked
+// Giu trang thai doc qua cac vong lap, ke ca khi TCP chia nho header/JPEG.
+static uint32_t streamWaitSince = 0;
+static char streamHeader[1024];
+static size_t streamHeaderLen = 0;
 static bool streamChunked = false;
 static size_t chunkLeft = 0;
-static bool chunkNeedCRLF = false;
+static uint8_t chunkTrailerLeft = 0;
+static char chunkSizeLine[24];
+static size_t chunkSizeLen = 0;
+static uint8_t streamRxBuf[1460];
+static size_t streamRxPos = 0;
+static size_t streamRxLen = 0;
+static bool jpegReading = false;
+static bool jpegOverflow = false;
+static size_t jpegBytes = 0;
+static int jpegPreviousByte = -1;
 
 // Ket qua nhan dien
 static uint32_t lastSeq = 0;
@@ -181,7 +205,7 @@ static void drawIdlePage();
 static void drawStatusPage(const char *title, const char *sub, uint16_t accent);
 static void streamStop();
 static bool streamConnect();
-static int readFrame(size_t *outLen);
+static int pollStream();
 static bool showJpeg(size_t len);
 static bool pollResult();
 static void applyResult(const char *json);
@@ -194,7 +218,6 @@ static void serialPoll();
 static void touchPoll();
 static void handleSerialLine(char *line);
 static void printStats();
-static void drawConnBox(const char *title, const char *sub);
 static void drawRotCard(uint8_t r);
 static void runOrientationWizard();
 
@@ -227,7 +250,7 @@ static void drawTopBar() {
   const char *state = "SAN SANG";
   if (scanning) {
     dot = TFT_ORANGE;
-    state = "DANG QUET";
+    state = waitingForFrame ? "CHO HINH" : "DANG QUET";
   } else if (ss == SS_LIVE) {
     dot = TFT_GREEN;
     state = "TRUC TIEP";
@@ -479,7 +502,7 @@ static const char *imgRotName(uint8_t r) {
 
 // Ve mot khoi pixel (da cat theo kich thuoc man hinh)
 static void drawBlock(int32_t x, int32_t y, int32_t stride,
-                      int32_t w, int32_t h, const uint16_t *px) {
+                      int32_t w, int32_t h, uint16_t *px) {
   x += drawOffX;
   y += drawOffY;
   if (x >= LCD_W || y >= LCD_H || x + w <= 0 || y + h <= 0) return;
@@ -499,11 +522,9 @@ static void drawBlock(int32_t x, int32_t y, int32_t stride,
   }
 }
 
-// Bo dem tam cho 1 DONG anh (man hinh rong toi da 320 px).
-// LUU Y: JPEGDEC (ban nay) tra ve khoi dang DAI NGANG rong bang ca anh va cao
-// vai dong (do duoc: stride=320 w=320 h=4), KHONG phai khoi 16x16. Vi vay
-// phai xu ly theo TUNG DONG, chia se 1 bo dem nho.
-static uint16_t rowTmp[320];
+// Xoay/lat theo dai 4 dong de gui SPI theo khoi. Khong can framebuffer.
+static constexpr int32_t kStripRows = 4;
+static uint16_t stripTmp[LCD_W * kStripRows];
 
 static int drawMCUs(JPEGDRAW *pDraw) {
   const int32_t stride = pDraw->iWidth;
@@ -513,7 +534,7 @@ static int drawMCUs(JPEGDRAW *pDraw) {
   if (w > stride) w = stride;
 
   // Khong xoay/lat, hoac khoi rong hon bo dem tam: ve thang
-  if (g_imgRot == 0 || w > 320 || imgOutW <= 0 || imgOutH <= 0) {
+  if (g_imgRot == 0 || w > LCD_W || imgOutW <= 0 || imgOutH <= 0) {
     drawBlock(pDraw->x, pDraw->y, stride, w, h, pDraw->pPixels);
     return 1;
   }
@@ -522,22 +543,23 @@ static int drawMCUs(JPEGDRAW *pDraw) {
   const int32_t by = pDraw->y;
   const bool revC = (g_imgRot == 1 || g_imgRot == 2);   // lat truc ngang
   const bool revR = (g_imgRot == 1 || g_imgRot == 3);   // lat truc doc
-  const uint16_t *src = pDraw->pPixels;
+  const int32_t dx = revC ? (imgOutW - bx - w) : bx;
+  const int32_t rowsToDraw = revR ? min(h, imgOutH - by) : h;
 
-  for (int32_t r = 0; r < h; ++r) {
-    const uint16_t *srow = src + (size_t)r * stride;
-
-    // Tao 1 dong dich (dao chieu ngang neu can)
-    if (revC) {
-      for (int32_t c = 0; c < w; ++c) rowTmp[w - 1 - c] = srow[c];
-    } else {
-      for (int32_t c = 0; c < w; ++c) rowTmp[c] = srow[c];
+  for (int32_t first = 0; first < rowsToDraw; first += kStripRows) {
+    const int32_t rows = min(kStripRows, rowsToDraw - first);
+    for (int32_t r = 0; r < rows; ++r) {
+      const uint16_t *src = pDraw->pPixels + (size_t)(first + r) * stride;
+      const int32_t dstRow = revR ? (rows - 1 - r) : r;
+      uint16_t *dst = stripTmp + (size_t)dstRow * w;
+      if (revC) {
+        for (int32_t c = 0; c < w; ++c) dst[c] = src[w - 1 - c];
+      } else {
+        memcpy(dst, src, (size_t)w * sizeof(uint16_t));
+      }
     }
-
-    const int32_t dy = revR ? (imgOutH - 1 - (by + r)) : (by + r);
-    const int32_t dx = revC ? (imgOutW - bx - w) : bx;
-    if (dy < 0 || dy >= LCD_H || dx + w <= 0 || dx >= LCD_W) continue;
-    tft.pushImage(dx + drawOffX, dy + drawOffY, w, 1, rowTmp);
+    const int32_t dy = revR ? (imgOutH - by - first - rows) : (by + first);
+    drawBlock(dx, dy, w, w, rows, stripTmp);
   }
   return 1;
 }
@@ -562,19 +584,16 @@ static bool showJpeg(size_t len) {
   drawOffX = (outW < LCD_W) ? (int16_t)((LCD_W - outW) / 2) : 0;
   drawOffY = (outH < LCD_H) ? (int16_t)((LCD_H - outH) / 2) : 0;
 
-  Serial.printf("[JPEG] %dx%d -> scale=%d out=%dx%d off=%d,%d\n",
-                w, h, opt, outW, outH, drawOffX, drawOffY);
-
+  tft.startWrite();
   if (outW < LCD_W || outH < LCD_H) {
-    tft.startWrite();
     tft.fillRect(drawOffX, drawOffY, outW, outH, TFT_BLACK);
-    tft.endWrite();
   }
 
   jpeg.setPixelType(RGB565_LITTLE_ENDIAN);
   uint32_t t0 = micros();
   int ok = jpeg.decode(0, 0, opt);
   lastDecodeMs = (micros() - t0) / 1000;
+  tft.endWrite();
   jpeg.close();
 
   if (!ok) {
@@ -585,58 +604,88 @@ static bool showJpeg(size_t len) {
 }
 
 // ============================== STREAM MJPEG ================================
+static constexpr int kStreamError = -1;
+static constexpr int kStreamPending = -2;
+
 static void streamStop() {
-  if (streamClient.connected()) streamClient.stop();
   streamClient.stop();
   ss = SS_OFF;
+  streamHeaderLen = 0;
   streamChunked = false;
   chunkLeft = 0;
-  chunkNeedCRLF = false;
+  chunkTrailerLeft = 0;
+  chunkSizeLen = 0;
+  streamRxPos = 0;
+  streamRxLen = 0;
+  jpegReading = false;
+  jpegOverflow = false;
+  jpegBytes = 0;
+  jpegPreviousByte = -1;
 }
 
-static int streamReadByte(uint32_t timeoutMs) {
-  uint32_t t0 = millis();
-  while (true) {
-    int n = streamClient.available();
-    if (n > 0) return streamClient.read();
-    if (!streamClient.connected()) return -1;
-    if (millis() - t0 > timeoutMs) return -2;
-    delay(1);
-  }
-}
-
-static int streamBodyByte(uint32_t timeoutMs) {
-  if (!streamChunked) return streamReadByte(timeoutMs);
-
-  for (;;) {
-    if (chunkLeft == 0) {
-      if (chunkNeedCRLF) {
-        int a = streamReadByte(timeoutMs);
-        int b = streamReadByte(timeoutMs);
-        if (a < 0 || b < 0) return -1;
-        chunkNeedCRLF = false;
+static int streamReadByte() {
+  if (streamRxPos == streamRxLen) {
+    // Doc TCP theo khoi; neu chua co byte nao thi tra ve loop ngay.
+    const int n = recv(streamClient.fd(), streamRxBuf, sizeof(streamRxBuf), MSG_DONTWAIT);
+    if (n <= 0) {
+      if (n < 0 && (errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR)) {
+        return kStreamPending;
       }
-      char line[24];
-      int n = 0;
-      for (;;) {
-        int c = streamReadByte(timeoutMs);
-        if (c < 0) return -1;
-        if (c == '\n') break;
-        if (c != '\r' && n < (int)sizeof(line) - 1) line[n++] = (char)c;
-      }
-      line[n] = '\0';
-      if (n == 0) continue;
-      char *end = nullptr;
-      unsigned long sz = strtoul(line, &end, 16);
-      if (end == line) return -1;
-      if (sz == 0) return -1;
-      chunkLeft = (size_t)sz;
+      return kStreamError;  // EOF hoac loi socket
     }
-    int b = streamReadByte(timeoutMs);
-    if (b < 0) return -1;
-    if (--chunkLeft == 0) chunkNeedCRLF = true;
+    streamRxPos = 0;
+    streamRxLen = (size_t)n;
+  }
+  return streamRxBuf[streamRxPos++];
+}
+
+static bool streamHeaderByte(int b) {
+  if (streamHeaderLen >= sizeof(streamHeader) - 1) return false;
+  streamHeader[streamHeaderLen++] = (char)b;
+  if (streamHeaderLen < 4 ||
+      memcmp(streamHeader + streamHeaderLen - 4, "\r\n\r\n", 4) != 0) return true;
+
+  streamHeader[streamHeaderLen] = '\0';
+  int status = 0;
+  if (sscanf(streamHeader, "HTTP/%*s %d", &status) != 1 || status != 200) {
+    Serial.printf("[CAM] Header loi: %.80s\n", streamHeader);
+    return false;
+  }
+  streamChunked = strstr(streamHeader, "chunked") || strstr(streamHeader, "Chunked");
+  ss = SS_LIVE;
+  streamWaitSince = millis();
+  Serial.printf("[CAM] Stream OK (%s)\n", streamChunked ? "chunked" : "raw");
+  return true;
+}
+
+// Tra lai byte payload, bo qua framing HTTP khi stream dung chunked encoding.
+static int streamBodyByte(int b) {
+  if (!streamChunked) return b;
+  if (chunkLeft > 0) {
+    if (--chunkLeft == 0) chunkTrailerLeft = 2;
     return b;
   }
+  if (chunkTrailerLeft > 0) {
+    if (b != (chunkTrailerLeft == 2 ? '\r' : '\n')) return kStreamError;
+    --chunkTrailerLeft;
+    return kStreamPending;
+  }
+  if (b == '\r') return kStreamPending;
+  if (b != '\n') {
+    if (chunkSizeLen < sizeof(chunkSizeLine) - 1) {
+      chunkSizeLine[chunkSizeLen++] = (char)b;
+    }
+    return kStreamPending;
+  }
+  if (chunkSizeLen == 0) return kStreamPending;
+  chunkSizeLine[chunkSizeLen] = '\0';
+  chunkSizeLen = 0;
+  char *end = nullptr;
+  errno = 0;
+  const unsigned long size = strtoul(chunkSizeLine, &end, 16);
+  if (end == chunkSizeLine || size == 0 || errno == ERANGE) return kStreamError;
+  chunkLeft = (size_t)size;
+  return kStreamPending;
 }
 
 static bool streamConnect() {
@@ -650,111 +699,75 @@ static bool streamConnect() {
     Serial.printf("[CAM] IP khong hop le: %s\n", camIp);
     return false;
   }
-  if (!streamClient.connect(addr, CAM_STREAM_PORT, 1500)) {
+  if (!streamClient.connect(addr, CAM_STREAM_PORT, 400)) {
     Serial.println("[CAM] TCP connect that bai");
     return false;
   }
   streamClient.setNoDelay(true);
-  streamClient.setTimeout(2000);
-
-  streamClient.print("GET /stream HTTP/1.1\r\nHost: ");
-  streamClient.print(camIp);
-  streamClient.print(":");
-  streamClient.print(CAM_STREAM_PORT);
-  streamClient.print("\r\nUser-Agent: CYD-FaceSync\r\nAccept: */*\r\n"
-                     "Connection: close\r\n\r\n");
-
-  char hdr[1024];
-  size_t hn = 0;
-  bool done = false;
-  uint32_t t0 = millis();
-  while (millis() - t0 < 5000) {
-    while (streamClient.available()) {
-      char c = (char)streamClient.read();
-      if (hn < sizeof(hdr) - 1) hdr[hn++] = c;
-      if (hn >= 4 &&
-          hdr[hn - 4] == '\r' && hdr[hn - 3] == '\n' &&
-          hdr[hn - 2] == '\r' && hdr[hn - 1] == '\n') {
-        done = true;
-        break;
-      }
-    }
-    if (done) break;
-    if (!streamClient.connected()) break;
-    delay(1);
-  }
-  hdr[hn] = '\0';
-
-  if (!done || !strstr(hdr, " 200 ")) {
-    Serial.printf("[CAM] Header loi (done=%d): %.80s\n", (int)done, hdr);
-    streamClient.stop();
+  char request[128];
+  const size_t len = snprintf(request, sizeof(request), "GET /stream HTTP/1.1\r\nHost: %s:%d\r\n"
+                              "User-Agent: CYD-FaceSync\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+                              camIp, CAM_STREAM_PORT);
+  if (len >= sizeof(request) || streamClient.write((const uint8_t *)request, len) != len) {
+    streamStop();
+    Serial.println("[CAM] Gui yeu cau stream that bai");
     return false;
   }
-
-  streamChunked = (strstr(hdr, "chunked") != NULL) ||
-                  (strstr(hdr, "Chunked") != NULL);
-  chunkLeft = 0;
-  chunkNeedCRLF = false;
-  Serial.printf("[CAM] Stream OK (%s)\n", streamChunked ? "chunked" : "raw");
+  ss = SS_CONNECTING;
+  streamWaitSince = millis();
   return true;
 }
 
-static int readFrame(size_t *outLen) {
-  size_t n = 0;
-  bool in = false;
-  bool overflow = false;
-  int prev = -1;
-  uint32_t t0 = millis();
-
-  // Trong dot quet, CAM chi gui frame moi ~2-5s (vong lap quet bi chan boi
-  // POST nhan dien) -> cho toi 7s moi coi la stream chet.
-  while (millis() - t0 < 12000) {
-    int b = streamBodyByte(7000);
-    if (b < 0) return -1;
-
-    if (!in) {
-      if (prev == 0xFF && b == 0xD8) {          // SOI
-        in = true;
-        n = 0;
-        overflow = false;
-        if (jpegCap >= 2) {
-          jpegBuf[n++] = 0xFF;
-          jpegBuf[n++] = 0xD8;
-        } else {
-          overflow = true;
-        }
-      }
-      prev = b;
-      continue;
+// Giu JPEG dang nhan qua cac vong loop; chi tra ve khi du ca khung.
+static bool streamJpegByte(int b) {
+  const int prev = jpegPreviousByte;
+  jpegPreviousByte = b;
+  if (prev == 0xFF && b == 0xD8) {  // SOI (ke ca khi can bo khung dang do)
+    bufferedFrameBytes = 0;
+    jpegReading = true;
+    jpegBytes = 0;
+    jpegOverflow = jpegCap < 2;
+    if (!jpegOverflow) {
+      jpegBuf[jpegBytes++] = 0xFF;
+      jpegBuf[jpegBytes++] = 0xD8;
     }
-
-    if (prev == 0xFF && b == 0xD8) {          // SOI moi truoc EOI -> bo cu, bat dau lai
-      n = 0;
-      overflow = false;
-      if (jpegCap >= 2) {
-        jpegBuf[n++] = 0xFF;
-        jpegBuf[n++] = 0xD8;
-      } else {
-        overflow = true;
-      }
-      prev = b;
-      continue;
-    }
-
-    if (n < jpegCap) jpegBuf[n++] = (uint8_t)b;
-    else overflow = true;
-
-    if (prev == 0xFF && b == 0xD9) {          // EOI
-      if (overflow) {
-        Serial.printf("[%lums] [CAM] Bo frame > %u bytes (thieu bo dem)\n",
-                      (unsigned long)millis(), (unsigned)jpegCap);
-        return 0;
-      }
-      *outLen = n;
-      return 1;
-    }
-    prev = b;
+    return false;
   }
+  if (!jpegReading) return false;
+  if (jpegBytes < jpegCap) jpegBuf[jpegBytes++] = (uint8_t)b;
+  else jpegOverflow = true;
+  if (prev != 0xFF || b != 0xD9) return false;  // chua co EOI
+
+  jpegReading = false;
+  const uint32_t receivedAt = millis();
+  lastReadMs = receivedAt - streamWaitSince;
+  streamWaitSince = receivedAt;
+  if (jpegOverflow) {
+    Serial.printf("[%lums] [CAM] Bo frame > %u bytes (thieu bo dem)\n",
+                  (unsigned long)receivedAt, (unsigned)jpegCap);
+    return false;
+  }
+  bufferedFrameBytes = jpegBytes;
+  return true;
+}
+
+// 1: co JPEG, 0: chua co du lieu/khung, -1: mat ket noi hoac timeout.
+static int pollStream() {
+  for (size_t i = 0; i < STREAM_READ_BUDGET; ++i) {
+    const int b = streamReadByte();
+    if (b == kStreamPending) break;
+    if (b == kStreamError) return -1;
+    if (ss == SS_CONNECTING) {
+      if (!streamHeaderByte(b)) return -1;
+      continue;
+    }
+    const int payload = streamBodyByte(b);
+    if (payload == kStreamError) return -1;
+    if (payload >= 0 && streamJpegByte(payload)) return 1;
+  }
+  if (millis() - streamWaitSince < STREAM_TIMEOUT_MS) return 0;
+  Serial.printf("[CAM] Timeout cho %s (%u ms)\n",
+                ss == SS_CONNECTING ? "HTTP header" : "JPEG", STREAM_TIMEOUT_MS);
   return -1;
 }
 
@@ -837,6 +850,8 @@ static void startScan(const char *why) {
   lastScanNotifyMs = scanStartMs;
   standbyShown = false;
   lastFrameValid = false;
+  waitingForFrame = false;
+  lastFrameMs = scanStartMs;
   lastScanOverlayMs = 0;
   lastRetry = 0;
   Serial.printf("[%lums] [CAM] Bat dau quet (%s) -> MO stream :81\n",
@@ -847,11 +862,13 @@ static void endScan(const char *why) {
   if (!scanning) return;
   scanning = false;
   forcedScan = false;
+  scanNotifiedByUdp = false;
   scanEndMs = millis();
   Serial.printf("[%lums] [CAM] Ket thuc quet (%s) -> DONG stream de ha nhiet\n",
                 (unsigned long)millis(), why);
   streamStop();
-  ss = SS_OFF;
+  if (waitingForFrame && lastFrameValid) drawTopBar();
+  waitingForFrame = false;
 }
 
 static void applyResult(const char *json) {
@@ -960,6 +977,8 @@ static void pollUdp() {
     lastScanNotifyMs = millis();
     if (on) {
       if (!scanning) startScan("udp");
+      scanNotifiedByUdp = true;
+      lastScanUdpMs = lastScanNotifyMs;
     } else if (scanning) {
       endScan("udp");
     }
@@ -1042,11 +1061,13 @@ static size_t rxLen = 0;
 static void printStats() {
   Serial.printf("[STATS] fw=%s ip=%s wifi=%d dBm heap=%u\n",
                 FW_VERSION, camIp, (int)WiFi.RSSI(), ESP.getFreeHeap());
-  Serial.printf("[STATS] stream=%d fps=%u frame=%u B decode=%u ms\n",
-                (int)ss, (unsigned)fps, (unsigned)lastFrameBytes,
-                (unsigned)lastDecodeMs);
-  Serial.printf("[STATS] scanning=%d paused=%d jpegCap=%u\n",
-                (int)scanning, (int)manualPaused, (unsigned)jpegCap);
+  Serial.printf("[STATS] stream=%d fps=%.1f frame=%u B read=%u ms decode=%u ms result=%u ms\n",
+                (int)ss, fps, (unsigned)lastFrameBytes, (unsigned)lastReadMs,
+                (unsigned)lastDecodeMs, (unsigned)lastResultRequestMs);
+  const uint32_t frameAge = scanning && !manualPaused ? millis() - lastFrameMs : 0;
+  Serial.printf("[STATS] scanning=%d paused=%d age=%u ms waiting=%d jpegCap=%u\n",
+                (int)scanning, (int)manualPaused, (unsigned)frameAge,
+                (int)waitingForFrame, (unsigned)jpegCap);
   Serial.printf("[STATS] imgrot=%u (%s) rot=%u %dx%d\n",
                 (unsigned)g_imgRot, imgRotName(g_imgRot),
                 (unsigned)g_rotation, tft.width(), tft.height());
@@ -1178,11 +1199,10 @@ static void handleSerialLine(char *line) {
     prefs.putUChar("irot", r);
     Serial.printf("[IMG] Da luu: %u = %s (chi tren CYD, CAM khong doi)\n",
                   (unsigned)r, imgRotName(r));
-    // Phan hoi NGAY tren man hinh: ve lai khung hinh dang giu (neu co), neu
-    // khong co thi hien trang thong bao che do dang chon.
-    if (lastFrameBytes > 0 && showJpeg(lastFrameBytes)) {
+    // Neu dang nhan JPEG moi, dung goc xoay moi khi nhan du ca khung.
+    if (bufferedFrameBytes > 0 && showJpeg(bufferedFrameBytes)) {
       drawOverlay();
-    } else {
+    } else if (!scanning) {
       char b[48];
       snprintf(b, sizeof(b), "%u = %s", (unsigned)r, imgRotName(r));
       drawStatusPage("XOAY HINH CAMERA", b, TFT_CYAN);
@@ -1666,9 +1686,9 @@ void setup() {
 
 // ============================== LOOP ========================================
 void loop() {
-  uint32_t now = millis();
   serialPoll();
   touchPoll();
+  uint32_t now = millis();
 
   // ---------------- WiFi ----------------
   if (WiFi.status() != WL_CONNECTED) {
@@ -1692,6 +1712,7 @@ void loop() {
     resultHttpClose();
     lastRetry = 0;
     lastFrameValid = false;
+    waitingForFrame = false;
     Serial.println("[WiFi] Da ket noi lai");
     if (scanning) {
       drawStatusPage("DANG QUET", "Dang lay hinh tu camera...", TFT_ORANGE);
@@ -1705,12 +1726,15 @@ void loop() {
   pollUdp();
 
   // ---------------- Doc trang thai ESP32-CAM (/result) ----------------
-  // Khi DANG QUET: KHONG poll (hoac poll rat thua) de nhuong thoi gian doc
-  // frame tu stream :81. Viec bat/tat quet duoc bao qua UDP + fail-safe.
+  // Chi dung HTTP dong bo de du phong neu khong con thong bao quet qua UDP.
+  now = millis();
+  const bool recentScanUdp = scanNotifiedByUdp && now - lastScanUdpMs < RESULT_UDP_GRACE_MS;
   const uint32_t pollInterval = scanning ? 2000 : RESULT_POLL_MS;
-  if (now - lastResultPoll >= pollInterval) {
+  if (!forcedScan && !recentScanUdp && now - lastResultPoll >= pollInterval) {
     lastResultPoll = now;
     pollResult();
+    now = millis();
+    lastResultRequestMs = now - lastResultPoll;
   }
 
   // ---------------- Khi NGHI: dinh ky tim lai camera neu IP sai ----------------
@@ -1753,21 +1777,21 @@ void loop() {
   // ---------------- Stream / decode ----------------
   // CHI truyen anh khi camera dang quet (bam nut). Khi nghI dong stream de
   // ESP32-CAM khong chup lien tuc -> giam nhiet, tiet kiem dien.
-  bool wantStream = scanning && !manualPaused;
+  const bool wantStream = scanning && !manualPaused;
+  now = millis();
 
   if (!wantStream) {
-    if (ss == SS_LIVE || ss == SS_CONNECTING) {
-      streamStop();
-      ss = SS_OFF;
-    }
+    if (ss != SS_OFF) streamStop();
+    waitingForFrame = false;
     if (manualPaused) {
       if (idleDirty) {
         drawIdlePage();
+        lastFrameValid = false;
         idleDirty = false;
       }
     } else {
       // Vua quet xong: giu khung cuoi them RESULT_HOLD_MS roi ve trang cho.
-      const bool holding = scanEndMs &&
+      const bool holding = lastFrameValid && scanEndMs &&
           ((int32_t)(now - scanEndMs) < (int32_t)RESULT_HOLD_MS);
       if (!holding && !standbyShown) {
         drawStandbyPage();
@@ -1776,86 +1800,89 @@ void loop() {
       }
     }
   } else {
-    if (ss == SS_LIVE) {
-      size_t len = 0;
-      int r = readFrame(&len);
+    if ((ss == SS_OFF || ss == SS_RETRY) && now - lastRetry >= STREAM_RETRY_MS) {
+      if (ss == SS_OFF && !lastFrameValid && !waitingForFrame) {
+        drawStatusPage("DANG QUET", "Dang lay hinh tu camera...", TFT_ORANGE);
+      }
+      if (streamConnect()) {
+        lastDiscovery = millis();
+      } else {
+        ss = SS_RETRY;
+        lastRetry = millis();
+        if (!recentScanUdp && udpReady && lastRetry - lastDiscovery > 12000) {
+          lastDiscovery = lastRetry;
+          discoverCam(700);
+        }
+      }
+    }
+
+    if (ss == SS_CONNECTING || ss == SS_LIVE) {
+      const int r = pollStream();
       if (r == 1) {
-        lastFrameBytes = len;
-        if (showJpeg(len)) {
-          framesThisSec++;
+        lastFrameBytes = bufferedFrameBytes;
+        if (showJpeg(bufferedFrameBytes)) {
+          framesInWindow++;
           framesTotal++;
           lastFrameValid = true;
+          const bool wasWaiting = waitingForFrame;
+          waitingForFrame = false;
           drawOverlay();
+          const uint32_t shownAt = millis();
+          if (wasWaiting) {
+            Serial.printf("[%lums] [CAM] Co hinh lai: gap=%u ms, read=%u ms, decode=%u ms\n",
+                          (unsigned long)shownAt, (unsigned)(shownAt - lastFrameMs),
+                          (unsigned)lastReadMs, (unsigned)lastDecodeMs);
+          }
+          lastFrameMs = shownAt;
+          lastScanOverlayMs = shownAt;
           if (framesTotal <= 3 || (framesTotal % 60) == 0) {
             Serial.printf("[%lums] [CAM] frame #%lu: %u B, decode %u ms\n",
-                          (unsigned long)now, (unsigned long)framesTotal,
-                          (unsigned)len, (unsigned)lastDecodeMs);
+                          (unsigned long)shownAt, (unsigned long)framesTotal,
+                          (unsigned)lastFrameBytes, (unsigned)lastDecodeMs);
           }
+        } else {
+          bufferedFrameBytes = 0;
         }
+        streamWaitSince = millis();
       } else if (r < 0) {
+        lastRetry = millis();
         Serial.printf("[%lums] [CAM] Stream loi -> ket noi lai\n",
-                      (unsigned long)now);
+                      (unsigned long)lastRetry);
         streamStop();
         ss = SS_RETRY;
-        lastRetry = now;
-        if (lastFrameValid) drawConnBox("MAT KET NOI", "Dang thu lai...");
-        else drawStatusPage("DANG QUET", "Dang lay hinh tu camera...", TFT_ORANGE);
       }
-      // r == 0: frame qua lon, da bo -> doc tiep frame sau
+    }
 
-      // Canh bao: da ket noi ma 3s chua co frame nao
-      static uint32_t tLiveWarn = 0;
-      if (!lastFrameValid && now - tLiveWarn > 3000) {
-        tLiveWarn = now;
-        Serial.printf("[%lums] [CAM] Da ket noi nhung CHUA co frame nao (3s)\n",
-                      (unsigned long)now);
-      }
-    } else if (ss == SS_RETRY || ss == SS_OFF) {
-      if (now - lastRetry >= STREAM_RETRY_MS) {
-        lastRetry = now;
-        ss = SS_CONNECTING;
-        if (!lastFrameValid) {
-          drawStatusPage("DANG QUET", "Dang lay hinh tu camera...", TFT_ORANGE);
-        }
-        if (streamConnect()) {
-          ss = SS_LIVE;
-          lastDiscovery = now;
-        } else {
-          ss = SS_RETRY;
-          if (!lastFrameValid) {
-            drawStatusPage("KHONG THAY CAMERA", "Kiem tra nguon / WiFi cua cam", TFT_RED);
-          }
-          if (now - lastDiscovery > 12000) {
-            lastDiscovery = now;
-            if (udpReady) discoverCam(700);
-          }
-        }
-      }
+    now = millis();
+    if (!waitingForFrame && now - lastFrameMs >= STREAM_GAP_MS) {
+      waitingForFrame = true;
+      Serial.printf("[%lums] [CAM] Cho hinh: age=%u ms, stream=%d\n",
+                    (unsigned long)now, (unsigned)(now - lastFrameMs), (int)ss);
+      if (lastFrameValid) drawTopBar();
+      else drawStatusPage("CHO HINH", "Dang lay hinh tu camera...", TFT_ORANGE);
+    }
+    if (waitingForFrame && lastFrameValid && now - lastScanOverlayMs >= 250) {
+      lastScanOverlayMs = now;
+      drawProgress();
     }
   }
 
   // ---------------- FPS ----------------
-  if (now - lastFpsMs >= 1000) {
-    fps = framesThisSec;
-    framesThisSec = 0;
-    lastFpsMs = now;
+  const uint32_t statsNow = millis();
+  const uint32_t fpsWindowMs = statsNow - lastFpsMs;
+  if (fpsWindowMs >= 1000) {
+    fps = framesInWindow * 1000.0f / fpsWindowMs;
+    framesInWindow = 0;
+    lastFpsMs = statsNow;
   }
 
   // ---------------- Log dinh ky ----------------
-  if (now - lastStatsMs >= 15000) {
-    lastStatsMs = now;
-    Serial.printf("[STATS] %u fps, frame %u B, decode %u ms, heap %u, ss=%d\n",
-                  (unsigned)fps, (unsigned)lastFrameBytes,
-                  (unsigned)lastDecodeMs, ESP.getFreeHeap(), (int)ss);
+  if (statsNow - lastStatsMs >= 15000) {
+    lastStatsMs = statsNow;
+    Serial.printf("[STATS] %.1f fps, frame %u B, read %u ms, decode %u ms, result %u ms, heap %u, ss=%d\n",
+                  fps, (unsigned)lastFrameBytes, (unsigned)lastReadMs,
+                  (unsigned)lastDecodeMs, (unsigned)lastResultRequestMs, ESP.getFreeHeap(), (int)ss);
   }
 
   delay(1);
-}
-
-// Draw a compact connection warning over the last camera frame.
-static void drawConnBox(const char *title, const char *sub) {
-  tft.fillRoundRect(24, 78, 272, 86, 12, TFT_BLACK);
-  tft.drawRoundRect(24, 78, 272, 86, 12, TFT_RED);
-  drawCenteredFit(title, LCD_W / 2, 109, 244, 2, TFT_RED, TFT_BLACK);
-  drawCenteredFit(sub, LCD_W / 2, 138, 244, 1, TFT_LIGHTGREY, TFT_BLACK);
 }

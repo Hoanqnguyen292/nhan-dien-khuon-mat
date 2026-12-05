@@ -3,4 +3,7 @@ opencv-contrib-python>=4.9,<5
 numpy>=1.26
 requests>=2.31
 Pillow>=10.0
+# Đọc ảnh HEIC/HEIF của iPhone (ảnh AVIF đã có sẵn trong Pillow >= 11.3).
+# Thiếu gói này thì ảnh HEIC không đăng ký được, server báo lỗi rõ ràng.
+pillow-heif>=0.16
 python-dotenv>=1.0

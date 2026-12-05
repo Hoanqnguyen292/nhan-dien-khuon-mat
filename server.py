@@ -50,6 +50,27 @@ from discovery import DISC_PORT, DiscoveryService
 from face_engine import DEFAULTS, FaceEngine, draw_text
 from stream import PhoneCamera
 
+# Pillow đọc được HEIC/HEIF/AVIF/TIFF và tôn trọng cờ xoay EXIF — những thứ
+# OpenCV không xử lý. Ảnh chụp bằng iPhone thường là HEIC + cờ xoay, nên thiếu
+# phần này thì giáo viên phải tự convert bằng ffmpeg mới đăng ký được.
+try:
+    from PIL import Image, ImageFile, ImageOps
+
+    # Ảnh điện thoại hay bị cắt cụt vài byte cuối; vẫn giải mã được phần còn lại
+    # thay vì báo "không đọc được ảnh".
+    ImageFile.LOAD_TRUNCATED_IMAGES = True
+except Exception:  # noqa: BLE001 - thiếu Pillow vẫn chạy được bằng OpenCV
+    Image = None
+
+# Plugin HeifImagePlugin: cần cho .heic/.heif (và .avif trên bản Pillow cũ).
+try:
+    from pillow_heif import register_heif_opener
+
+    register_heif_opener()
+    HEIF_OK = True
+except Exception:  # noqa: BLE001
+    HEIF_OK = False
+
 BASE_DIR = Path(__file__).resolve().parent
 ENV_PATH = BASE_DIR / ".env"
 # utf-8-sig: nuốt BOM nếu .env được lưu bằng Notepad/PowerShell. Nếu không, khoá
@@ -67,7 +88,6 @@ cam_app = Flask("camera", root_path=str(BASE_DIR))    # CAMERA_PORT: debug devel
 portal = Flask("portal", root_path=str(BASE_DIR))     # PORT: đăng nhập + admin/GV
 for _a in (cam_app, portal):
     _a.json.ensure_ascii = False
-    _a.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024  # 20 MB
 
 
 # .env
@@ -166,7 +186,25 @@ SETTINGS = {
     not in ("0", "false", "no", "off"),
     # Token xác thực ESP32 POST /api/esp32/frame (trống = tắt kiểm tra)
     "push_token": (os.getenv("PUSH_TOKEN") or "").strip(),
+    # Cạnh dài tối đa của ảnh sau khi giải mã (px). Engine chỉ cắt mặt rồi
+    # resize về 112x112, nên giữ ảnh 12MP gốc chỉ tốn RAM/CPU vô ích.
+    # Đặt 0 để giữ nguyên độ phân giải.
+    "max_image_side": _env_number("MAX_IMAGE_SIDE", 1600, int),
+    # Giới hạn toàn bộ body request (MB). 8 ảnh điện thoại (PNG 12MP ~12 MB/ảnh
+    # khi gửi multipart) cần khoảng 100 MB -> mặc định 128 MB.
+    "max_upload_mb": _env_number("MAX_UPLOAD_MB", 128, int),
 }
+
+# Chặn body quá lớn trước khi Flask đọc (tránh ngốn RAM). Giới hạn cũ 20 MB làm
+# ảnh HEIC/PNG độ phân giải gốc không thể đăng ký được — lỗi 413 "The data value
+# transmitted exceeds the capacity limit". Chỉnh trong .env nếu cần rộng hơn.
+for _a in (cam_app, portal):
+    _a.config["MAX_CONTENT_LENGTH"] = max(1, int(SETTINGS["max_upload_mb"])) * 1024 * 1024
+    # Ảnh lớn được Werkzeug ghi ra file tạm thay vì giữ hết trong RAM, nên hạ
+    # ngưỡng spool xuống 256 KB cho chắc (mặc định đã là 500 KB).
+    _a.config["MAX_FORM_MEMORY_SIZE"] = 256 * 1024
+
+MAX_IMAGE_SIDE = max(0, int(SETTINGS["max_image_side"]))
 # Hai cổng phải khác nhau thì mới chạy được cả hai ứng dụng trên một máy.
 if SETTINGS["camera_port"] == SETTINGS["port"]:
     SETTINGS["camera_port"] = SETTINGS["port"] + 1
@@ -234,6 +272,19 @@ def _handle_error(exc):
     """Lỗi không mong muốn ở /api/* trả JSON (thay vì trang HTML 500)."""
     if isinstance(exc, HTTPException):
         if request.path.startswith("/api/"):
+            if exc.code == 413:
+                # Werkzeug trả câu tiếng Anh khó hiểu ("The data value transmitted
+                # exceeds the capacity limit") -> dịch sang hướng dẫn cụ thể.
+                return jsonify({
+                    "ok": False,
+                    "code": "payload_too_large",
+                    "error": (
+                        f"Tổng dung lượng ảnh gửi lên vượt "
+                        f"{SETTINGS['max_upload_mb']} MB. Hãy chọn ít ảnh hơn, "
+                        "hoặc dùng ảnh JPG/nhỏ hơn (ảnh HEIC/PNG độ phân giải "
+                        "gốc rất nặng)."
+                    ),
+                }), 413
             return jsonify({"ok": False, "error": exc.description or str(exc)}), exc.code
         return exc
     current_app.logger.exception("Lỗi tại %s %s", request.method, request.path)
@@ -567,23 +618,146 @@ camera = PhoneCamera(on_frame=on_phone_frame)
 
 
 # helpers
-def decode_image(payload):
-    """Nhận bytes / base64 / data-URL -> ảnh BGR (None nếu lỗi)."""
+# Định dạng mà cv2.imdecode không đọc được, hoặc đọc sai (bỏ qua cờ xoay EXIF).
+_MP4_BRANDS = (
+    b"heic", b"heix", b"heim", b"heis", b"heif", b"hevm",
+    b"hevc", b"hevx", b"mif1", b"msf1", b"avif", b"avis",
+)
+
+
+def _payload_bytes(payload):
+    """bytes / base64 / data-URL -> bytes thô của file ảnh (b"" nếu không có)."""
     if payload is None:
+        return b""
+    if isinstance(payload, (bytes, bytearray, memoryview)):
+        return bytes(payload)
+    if not isinstance(payload, str):
+        return b""
+    s = payload.strip()
+    if not s:
+        return b""
+    if s[:5].lower() == "data:" and "," in s:
+        s = s.split(",", 1)[1].strip()
+    # base64 thiếu padding (một số client cắt '=' cuối) vẫn giải mã được.
+    try:
+        return base64.b64decode(s + "=" * (-len(s) % 4))
+    except Exception:  # noqa: BLE001
+        pass
+    try:  # base64url: JS có thể xuất '-' và '_' thay cho '+' '/'
+        return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+    except Exception:  # noqa: BLE001
+        return b""
+
+
+def _jpeg_rotated(data):
+    """True nếu JPEG có cờ xoay EXIF (iPhone hay lưu ảnh nằm ngang + tag 6/8)."""
+    if Image is None or data[:2] != b"\xff\xd8":
+        return False
+    # APP1 (EXIF) có thể nằm sau APP0 (JFIF) -> quét vài segment đầu của file.
+    i, has_exif = 2, False
+    while i + 4 <= len(data) and i < 4096:
+        if data[i] != 0xFF:
+            break
+        marker = data[i + 1]
+        if marker == 0xDA:                     # SOS: hết phần header
+            break
+        seg = int.from_bytes(data[i + 2:i + 4], "big")
+        if marker == 0xE1 and data[i + 4:i + 8] == b"Exif":
+            has_exif = True
+            break
+        i += 2 + seg
+    if not has_exif:
+        return False
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            return int(im.getexif().get(0x0112, 1) or 1) != 1
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _needs_pillow(data):
+    """True nếu OpenCV sẽ không đọc được hoặc đọc ra ảnh bị xoay."""
+    if len(data) < 12:
+        return True
+    if data[4:8] == b"ftyp" and data[8:12] in _MP4_BRANDS:
+        return True                       # HEIC/HEIF/AVIF
+    if data[:2] == b"\xff\xd8":
+        return _jpeg_rotated(data)        # JPEG có EXIF orientation
+    return False
+
+
+def _decode_pillow(data, max_side=0):
+    """Giải mã bằng Pillow: HEIC/HEIF, AVIF, TIFF, ảnh xoay EXIF, ảnh có alpha."""
+    if Image is None:
         return None
-    if isinstance(payload, str):
-        s = payload.strip()
-        if s.lower().startswith("data:") and "," in s:
-            s = s.split(",", 1)[1]
-        try:
-            data = base64.b64decode(s)
-        except Exception:  # noqa: BLE001
-            return None
-    else:
-        data = bytes(payload)
+    with Image.open(io.BytesIO(data)) as im:
+        if max_side:
+            # JPEG: bảo decoder trả ảnh nhỏ sẵn (1/2, 1/4, 1/8) thay vì giải mã
+            # full 12MP rồi mới resize -> nhanh và ít RAM hơn nhiều.
+            try:
+                im.draft("RGB", (max_side, max_side))
+            except Exception:  # noqa: BLE001 - draft chỉ hỗ trợ JPEG
+                pass
+        im = ImageOps.exif_transpose(im)          # xoay đúng chiều
+        if im.mode in ("RGBA", "LA", "P"):
+            # Nền trắng cho ảnh trong suốt: bỏ alpha thẳng sẽ ra viền đen.
+            rgba = im.convert("RGBA")
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.getchannel("A"))
+            im = bg
+        else:
+            im = im.convert("RGB")
+        return cv2.cvtColor(np.asarray(im), cv2.COLOR_RGB2BGR)
+
+
+def _shrink(img, max_side=0):
+    """Thu nhỏ ảnh về cạnh dài tối đa (px). max_side=0 -> giữ nguyên."""
+    if not max_side or img is None or getattr(img, "size", 0) == 0:
+        return img
+    h, w = img.shape[:2]
+    side = max(h, w)
+    if side <= max_side:
+        return img
+    k = max_side / float(side)
+    return cv2.resize(
+        img,
+        (max(1, int(round(w * k))), max(1, int(round(h * k)))),
+        interpolation=cv2.INTER_AREA,
+    )
+
+
+def decode_image(payload):
+    """Nhận bytes / base64 / data-URL -> ảnh BGR (None nếu lỗi).
+
+    Ảnh nào cũng đăng ký được:
+      * JPEG/PNG/WEBP/BMP: OpenCV (đường nhanh, dùng cho khung ESP32 12 fps).
+      * HEIC/HEIF (iPhone), AVIF, TIFF, ảnh có alpha, ảnh xoay EXIF: Pillow
+        (+ plugin pillow-heif) — những thứ cv2.imdecode trả None.
+      * Ảnh được thu nhỏ ngay về MAX_IMAGE_SIDE: engine chỉ cắt mặt rồi resize
+        về 112x112 nên độ phân giải gốc không giúp nhận diện tốt hơn.
+    """
+    data = _payload_bytes(payload)
     if not data:
         return None
-    return cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+    img = None
+    if not _needs_pillow(data):
+        try:
+            img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+        except Exception:  # noqa: BLE001
+            img = None
+        if getattr(img, "size", 0) == 0:
+            img = None
+    if img is None:
+        try:
+            img = _decode_pillow(data, MAX_IMAGE_SIDE)
+        except Exception:  # noqa: BLE001
+            img = None
+        if img is None or getattr(img, "size", 0) == 0:
+            return None
+    return _shrink(img, MAX_IMAGE_SIDE)
+
+
+FILE_FIELDS = ("images", "image", "file", "frame", "upload", "capture")
 
 
 def collect_images(limit: int = 8):
@@ -592,34 +766,50 @@ def collect_images(limit: int = 8):
     Chấp nhận mọi kiểu gửi phổ biến:
       - multipart/form-data kèm file -> files[images|image|file|frame|upload|capture]
         (ESP32-CAM gửi field "file", web gửi "images")
+        Ưu tiên cách này: Werkzeug ghi file lớn ra đĩa tạm, không base64 (+33%)
+        và không giữ cả body trong RAM.
       - application/json            -> {"images": [b64, ...]}
       - form-urlencoded             -> request.form
+
+    Trả (images, payload). payload["_sent"] / payload["_undecodable"] cho biết
+    người dùng gửi mấy ảnh và mấy ảnh không giải mã được -> báo lỗi chính xác
+    thay vì "Chưa có ảnh khuôn mặt" khi thực ra họ đã chọn ảnh.
     """
-    FILE_FIELDS = ("images", "image", "file", "frame", "upload", "capture")
     images = []
+    sent = 0
+    failed = 0
     payload = {}
+
     if request.files:
+        # Giải mã ngay từng file rồi bỏ bytes thô: body multipart đã được
+        # Werkzeug ghi ra đĩa tạm, giữ thêm list bytes nữa là phí RAM.
         for key in FILE_FIELDS:
             for f in request.files.getlist(key):
                 if not f:
                     continue
-                try:
-                    img = decode_image(f.read())
-                except Exception:  # noqa: BLE001
-                    continue
-                if img is not None:
-                    images.append(img)
+                sent += 1
                 if len(images) >= limit:
-                    break
-            if len(images) >= limit:
-                break
+                    continue        # vẫn đếm để báo lỗi, nhưng không giải mã
+                try:
+                    blob = f.read()
+                except Exception:  # noqa: BLE001
+                    failed += 1
+                    continue
+                img = decode_image(blob)
+                del blob
+                if img is None:
+                    failed += 1
+                    continue
+                images.append(img)
         payload = request.form.to_dict() if request.form else {}
-    if not images:
+    else:
         # không có file -> thử JSON, rồi tới form-urlencoded
         if request.is_json:
             payload = request.get_json(silent=True) or {}
         elif request.form:
             payload = request.form.to_dict()
+        if not isinstance(payload, dict):
+            payload = {}
         items = []
         for key in ("images", "image", "file", "frame"):
             v = payload.get(key)
@@ -632,16 +822,38 @@ def collect_images(limit: int = 8):
                 if lst:
                     items = lst
                     break
-    else:
-        items = []
-
-    if isinstance(items, str):
-        items = [items]
-    for it in items[:limit]:
-        img = decode_image(it)
-        if img is not None:
+        if isinstance(items, str):
+            items = [items]
+        elif not isinstance(items, (list, tuple)):
+            items = []
+        items = list(items[:limit])
+        sent = len(items)
+        for blob in items:
+            img = decode_image(blob)
+            if img is None:
+                failed += 1
+                continue
             images.append(img)
+
+    payload = dict(payload) if isinstance(payload, dict) else {}
+    payload["_sent"] = sent
+    payload["_undecodable"] = failed
     return images, payload
+
+
+def _no_image_reason(data):
+    """Vì sao không có ảnh nào dùng được — nói rõ định dạng/hướng khắc phục."""
+    sent = int(data.get("_sent") or 0) if isinstance(data, dict) else 0
+    if sent <= 0:
+        return "Chưa có ảnh khuôn mặt — hãy chọn ảnh tải lên"
+    msg = (
+        f"Không đọc được {sent} ảnh đã gửi. Hỗ trợ: JPG, PNG, WEBP, BMP, TIFF, "
+        "AVIF và HEIC/HEIF (ảnh iPhone). Ảnh có thể bị hỏng — hãy thử mở bằng "
+        "trình xem ảnh, chụp lại màn hình hoặc lưu thành JPG."
+    )
+    if not HEIF_OK:
+        msg += " Riêng HEIC/HEIF cần cài thêm: pip install pillow-heif"
+    return msg
 
 
 def extract_jpegs(raw: bytes):
@@ -1035,7 +1247,7 @@ def api_create_student():
     if auth.is_teacher() and not auth.can_see_class(class_name):
         return auth.deny_json(f"Bạn không được đăng ký học sinh cho lớp {class_name}", 403)
     if not images:
-        return err("Chưa có ảnh khuôn mặt — hãy chọn ảnh tải lên")
+        return err(_no_image_reason(data))
 
     student_id = db.create_student(full_name, date_of_birth, class_name)
     out = engine.add_samples(student_id, images)
@@ -1120,9 +1332,9 @@ def api_add_samples(sid):
         return err("Không tồn tại", 404)
     if not auth.can_see_class(st.get("class_name") or ""):
         return auth.deny_json("Không có quyền sửa học sinh này", 403)
-    images, _ = collect_images(limit=8)
+    images, data = collect_images(limit=8)
     if not images:
-        return err("Chưa có ảnh")
+        return err(_no_image_reason(data))
     out = engine.add_samples(sid, images)
     if out["saved"] == 0:
         if out["faces"]:

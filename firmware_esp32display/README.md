@@ -49,8 +49,8 @@ Tóm tắt:
    giảm tải máy chủ và tiết kiệm điện. Màn hình CYD hiển thị trang "SẴN SÀNG ĐIỂM DANH".
    Kết nối Wi-Fi + UDP 4321 + truy vấn `/result` vẫn được duy trì để khi nhấn nút
    có hình ảnh ngay, không phải chờ kết nối lại.
-2. Đọc `GET http://<cam>:80/result` mỗi 0,5 giây, hiển thị thông báo:
-   `ĐIỂM DANH OK` / `ĐÃ ĐIỂM DANH` / `KHÔNG NHẬN RA` / `LỖI CAMERA` / `LỖI MẠNG`.
+2. Đọc `GET http://<cam>:80/result` mỗi 0,5 giây khi chờ. Trong lúc quét, chỉ
+   truy vấn khi không có thông báo quét qua UDP gần đây. Kết quả được ghi ra Serial.
 3. ESP32-CAM thông báo thời điểm bắt đầu/kết thúc quét qua UDP
    `FACESYNC|SCAN|1|<ip>` / `FACESYNC|SCAN|0|<ip>` (cổng 4321) -> CYD
    mở/đóng luồng hình ảnh **ngay lập tức**, không cần chờ chu kỳ truy vấn 0,5 giây.
@@ -157,7 +157,7 @@ Lệnh Serial:
 | `/rgb rgb` \| `/rgb bgr` | Đổi thứ tự màu RGB <-> BGR - có hiệu lực ngay |
 | `/imgrot 0..3` | Xoay/lật **hình camera trên CYD** (0=giữ nguyên, 1=xoay 180, 2=lật ngang, 3=lật dọc). **Không** đổi hướng cảm biến trên ESP32-CAM nên ảnh gửi đến máy chủ nhận diện vẫn đúng. Lưu vào NVS. |
 | `/touch` | Bật/tắt in tọa độ cảm ứng (hiệu chuẩn) |
-| `/stats` | FPS, kích thước khung hình, thời gian giải mã, heap |
+| `/stats` | FPS hiển thị, kích thước JPEG, thời gian chờ/đọc khung (`read`), giải mã/vẽ JPEG (`decode`), truy vấn `/result` (`result`), thời gian chưa có ảnh mới (`age`), heap |
 | `/reboot` | Khởi động lại |
 
 ## B.6 Hiệu chuẩn cảm ứng
@@ -201,7 +201,7 @@ Cách chọn nhanh: chạm góc **trên-trái**. Tọa độ in ra phải gần 
 | Chọn `/rot 1 3 5 7` nhưng hình KHÔNG xoay | Panel là **ST7789** chứ không phải ILI9341: nhập `/drv st7789`, sau đó `/reboot`. |
 | Màn hình tối, chữ mờ | Điều chỉnh độ sáng bằng PWM tại `TFT_BL` (hiện đang bật ở mức cao). |
 | Không tìm thấy camera | Nhập `/find`, sau đó `/ip <ip-cam>`. Kiểm tra cùng Wi-Fi/LAN và ESP32-CAM đang bật. |
-| Hình bị giật, FPS thấp | Xem `/stats`: nếu thời gian giải mã > 60ms, kiểm tra `SPI_FREQUENCY` (40MHz). Nhiều thiết bị cùng xem luồng sẽ tranh giành khung hình. |
+| Hình đứng vài giây khi bấm nút | Sau 2 giây chưa có ảnh mới, CYD giữ ảnh cuối và hiện `CHO HINH`; ảnh tự tiếp tục khi nhận được khung mới. So sánh `/stats` khi chạy `/scan` và khi bấm nút trên ESP32-CAM. Nếu `age` và `read` tăng còn `decode` thấp, CYD đang chờ dữ liệu từ camera. Dòng `[CAM] Co hinh lai` ghi độ dài khoảng gián đoạn (`gap`). |
 | Luôn hiện `KẾT NỐI` | Camera đang bị thiết bị khác chiếm dụng (mở nhiều tab `/stream`). Đóng bớt tab. |
 | Chạm nút không phản hồi | Chạy `/touch` để kiểm tra tọa độ; hiệu chuẩn lại theo mục B.6. |
 | Treo khi quét | Kiểm tra `scanning` có chuyển thành 1 không (log `[CAM] Bắt đầu quét`). Cơ chế an toàn sẽ tự thoát sau 20 giây. |

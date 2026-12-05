@@ -107,7 +107,7 @@
       </div>
       <div class="field">
         <label for="regFile">Ảnh khuôn mặt <span class="opt">(chọn được nhiều ảnh)</span></label>
-        <input type="file" id="regFile" accept="image/*" multiple>
+        <input type="file" id="regFile" accept="image/*,.heic,.heif" multiple>
         <div class="thumbs" id="regPrev" aria-live="polite"></div>
       </div>
       <button class="block ok" type="submit">Đăng ký khuôn mặt</button>
@@ -733,7 +733,7 @@
     <p class="sub" id="faceSub">Tải ảnh lên để bổ sung mẫu cho học sinh này (tối đa 8 ảnh/lần).</p>
     <div class="field">
       <label for="faceFile">Ảnh mới</label>
-      <input type="file" id="faceFile" accept="image/*" multiple>
+      <input type="file" id="faceFile" accept="image/*,.heic,.heif" multiple>
     </div>
     <div class="foot">
       <button type="button" class="ghost danger" id="faceReset">Xoá toàn bộ mẫu cũ</button>
@@ -934,26 +934,37 @@ Array.prototype.forEach.call(document.querySelectorAll('[data-close]'), function
   b.addEventListener('click', function () { closeModal(b.getAttribute('data-close')); });
 });
 
-/* Đọc file -> dataURL để gửi JSON (đăng ký / thêm mẫu) */
-function readFiles(files) {
-  return Promise.all(Array.prototype.map.call(files, function (f) {
-    return new Promise(function (res, rej) {
-      var r = new FileReader();
-      r.onload = function () { res(r.result); };
-      r.onerror = function () { rej(new Error('Không đọc được file ' + f.name)); };
-      r.readAsDataURL(f);
-    });
-  }));
+/* Gửi ảnh dạng multipart/form-data.
+   - Không base64 -> nhỏ hơn 33% và server ghi file lớn ra đĩa tạm, không giữ
+     cả body trong RAM (JSON base64 là nguyên nhân lỗi 413 trước đây).
+   - HEIC/HEIF: trình duyệt không đọc được thì vẫn gửi nguyên file, server tự
+     giải mã bằng Pillow + pillow-heif (không cần convert bằng ffmpeg). */
+function uploadImages(url, files, fields) {
+  var fd = new FormData();
+  Object.keys(fields || {}).forEach(function (k) {
+    var v = fields[k];
+    if (v !== undefined && v !== null) fd.append(k, v);
+  });
+  Array.prototype.forEach.call(files, function (f) { fd.append('images', f, f.name); });
+  return api(url, {method: 'POST', body: fd});
 }
 function previewFiles(input, box) {
   box.innerHTML = '';
   Array.prototype.forEach.call(input.files, function (f) {
-    if (!/^image\//.test(f.type)) return;
+    // HEIC/HEIF: Windows có thể báo type rỗng -> vẫn nhận theo đuôi file.
+    if (!/^image\//.test(f.type) && !/\.(heic|heif|avif|tiff?)$/i.test(f.name)) return;
     var img = document.createElement('img');
     img.className = 'pop';
     img.title = f.name;
     img.src = URL.createObjectURL(f);
     img.onload = function () { URL.revokeObjectURL(img.src); };
+    img.onerror = function () {
+      // Chrome không xem được HEIC nhưng server vẫn đọc được -> ghi chú thay ảnh lỗi.
+      URL.revokeObjectURL(img.src);
+      img.removeAttribute('src');
+      img.alt = f.name;
+      img.title = f.name + ' (server sẽ tự đọc ảnh này)';
+    };
     box.appendChild(img);
   });
 }
@@ -974,11 +985,8 @@ if ($('regForm')) {
     if (!files.length) { toast('Chọn ảnh khuôn mặt tải lên', true); return; }
     if (files.length > 8) { toast('Mỗi lần tối đa 8 ảnh', true); return; }
     $('regMsg').textContent = 'Đang đăng ký...';
-    readFiles(files).then(function (images) {
-      return api('/api/students', {
-        method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({full_name: name, date_of_birth: dob, class_name: cls, images: images})
-      });
+    uploadImages('/api/students', files, {
+      full_name: name, date_of_birth: dob, class_name: cls
     }).then(function (d) {
       toast('Đã đăng ký ' + name + ' với ' + d.samples + ' mẫu khuôn mặt', false);
       setTimeout(function () { location.reload(); }, 700);
@@ -1006,12 +1014,7 @@ if ($('faceAdd')) {
     if (!files.length) { toast('Chọn ảnh trước', true); return; }
     if (files.length > 8) { toast('Mỗi lần tối đa 8 ảnh', true); return; }
     $('faceMsg').textContent = 'Đang tải lên...';
-    readFiles(files).then(function (images) {
-      return api('/api/students/' + faceId + '/samples', {
-        method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({images: images})
-      });
-    }).then(function (d) {
+    uploadImages('/api/students/' + faceId + '/samples', files).then(function (d) {
       if (d.added === 0) {
         $('faceMsg').textContent = d.note || 'Không thêm được mẫu nào.';
       } else {

@@ -1,66 +1,40 @@
-"""Phát hiện, nhận dạng và theo dõi khuôn mặt.
 
-Kiến trúc 3 tầng, mỗi tầng tự lùi về bản cũ nếu thiếu model:
-    FaceDetector   YuNet (có 5 điểm mốc)      -> Haar cascade
-    FaceMatcher    SFace (vector 128 chiều)     -> LBPH
-    FaceTracker    khớp track theo IoU + vector, làm mượt ô vuông, CSRT nối frame hụt
-
-Ba nâng cấp chính so với bản cũ (Haar + LBPH):
-  1. KHÔNG NHẦM NGƯỜI khi khung hình có nhiều người:
-     - so khớp vector mặt thay vì khoảng cách pixel;
-     - ngưỡng riêng cho từng người, tính từ độ tự phân bố mẫu của chính họ;
-     - bắt buộc có khoảng cách bỏ ngỏ so với ứng viên thứ hai (loại người nhập nhằng);
-     - mỗi người chỉ được chiếm tối đa 1 ô trong cùng một khung hình.
-  2. CĂN MẶT theo điểm mốc trước khi trích đặc trưng: đầu xoay/nghiêng vẫn khớp.
-  3. THEO DÕI ỔN ĐỊNH: ô vuông làm mượt theo thời gian, giữ nguyên ID khi mất
-     detect, chỉ chốt tên sau khi đủ số khung xác nhận -> nhãn không nhấp nháy.
-
-Nhãn vẽ bằng Pillow để hiển thị đúng tiếng Việt (có dấu).
-"""
 import shutil
 import threading
 import time
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
-
 import database as db
+SFACE_SIZE = (112, 112)          
+LBPH_SIZE = (200, 200)          
 
-#hằng số
-SFACE_SIZE = (112, 112)          # ảnh chuẩn cho SFace
-LBPH_SIZE = (200, 200)           # ảnh cũ cho LBPH
-
-# Ngưỡng mặc định theo đơn vị của từng bộ so khớp (đều là "càng nhỏ càng giống"):
-#   - cosin (SFace): đo trên ảnh thật -> cùng người <= 0.34, người khác 0.84.
-#     Ngưỡng chính thức của OpenCV là 0.363; 0.42 chừa biên cho ảnh nhỏ/ánh sáng lệch.
-#   - LBPH (cũ): cùng người ~60, người khác ~89 => 75 là điểm giữa an toàn.
+# Ngưỡng mặc định theo đơn vị của từng bộ so khớpđều là càng nhỏ càng giống
+# cosin (SFace): đo trên ảnh thật cùng người <= 0.34, người khác 0.84
+#  Ngưỡng chính thức của OpenCV là 0.363; 0.42 chừa biên cho ảnh nhỏ ánh sáng lệch
+#LBPH cũ cùng người ~60 người khác ~89-75 là điểm giữa an toàn
 DEFAULTS = {
-    "match_threshold": 0.42,      # khoảng cách lớn nhất vẫn coi là khớp
-    "match_margin": 0.10,         # chênh lệch tối thiểu so với người thứ hai
-    "adaptive_threshold": True,   # tự siết ngưỡng cho người có mẫu chuẩn
-    "detect_score": 0.62,         # ngưỡng chắc chắn của YuNet
-    "min_face_size": 44,          # bỏ mặt nhỏ hơn (px) -> giảm nhầm, tăng tốc
-    "detect_width": 640,          # bề rộng chuẩn cho ảnh chạy detector (0 = giữ nguyên).
-                                 # Luôn đưa ảnh về bề rộng này: thu lớn để tiết kiệm,
-                                 # phóng nhỏ để YuNet bắt được mặt nhỏ (camera độ phân giải thấp).
-    "detect_every": 2,            # chạy detector mỗi N khung (1 = mỗi khung)
-    "feature_every": 2,           # trích vector mới mỗi N khung cho mỗi track
-    "blur_min": 12.0,             # biến Laplacian dưới ngưỡng này coi như mờ nét
-    "sample_min": 48,             # mặt nhỏ hơn (px) thì không nhận làm mẫu
-    # --- Cổng chất lượng khi CHỐT TÊN (chống nhận nhầm người lạ) ------------
-    # Mặt càng nhỏ / càng mờ thì vector SFace càng nhiễu, dễ trùng ngẫu nhiên
-    # với mẫu của học sinh khác. Hai ngưỡng dưới đây chặn việc CHỐT TÊN
-    # (không chặn việc phát hiện hay đăng ký mẫu).
-    "recognize_min_face": 64,     # cạnh mặt tối thiểu, px quy về khung rộng 640
-    "recognize_blur_min": 15.0,   # độ nét Laplacian tối thiểu của vùng mặt
-    "sample_dedup": 0.12,         # bỏ mẫu gần trùng mẫu đã có
-    "augment_flip": True,         # lưu thêm bản lật ngang cho mỗi mẫu
-    # Cân bằng sáng (CLAHE) trước khi trích đặc trưng: giúp nhận diện ổn định khi
-    # ánh sáng đổi (tối/sáng, ngược sáng). 0 = tắt (quay lại hành vi cũ).
+    "match_threshold": 0.42,     
+    "match_margin": 0.10,        
+    "adaptive_threshold": True,  
+    "detect_score": 0.62,        
+    "min_face_size": 44,         
+    "detect_width": 640,          
+                                
+                                 
+    "detect_every": 2,            
+    "feature_every": 2,           
+    "blur_min": 12.0,             
+    "sample_min": 48,             
+    
+    "recognize_min_face": 64,    
+    "recognize_blur_min": 15.0,  
+    "sample_dedup": 0.12,         
+    "augment_flip": True,        
+   
     "light_norm": True,
     "track_enabled": True,
     "track_backend": "medianflow",  # medianflow | kcf | csrt | none
