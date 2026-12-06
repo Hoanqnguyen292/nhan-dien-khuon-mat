@@ -308,6 +308,12 @@ if _box0:
     print(f"   mặt thật: size={side:.0f}px blur={blur:.0f} reject={eng._quality_reject(frames[0], _box0)}")
     check("mặt thật đủ lớn và nét -> không bị chặn",
           eng._quality_reject(frames[0], _box0) is None, (side, blur))
+    check("detector score quá thấp -> ly_do=score",
+          eng._quality_reject(frames[0], _box0, 0.05) == "score",
+          eng._quality_reject(frames[0], _box0, 0.05))
+    check("detector score đủ cao -> không bị chặn",
+          eng._quality_reject(frames[0], _box0, 0.9) is None,
+          eng._quality_reject(frames[0], _box0, 0.9))
 eng.configure(recognize_min_face=4096)   # buộc mọi mặt bị cổng kích thước loại
 res_q, _ = eng.process(frames[0], draw=False, track=False)
 check("cổng chất lượng chặn -> match=False (không điểm danh)",

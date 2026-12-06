@@ -2,6 +2,7 @@
 
 Run: python -m unittest -v test_regressions
 """
+import base64
 import os
 import re
 import shutil
@@ -265,6 +266,51 @@ class ServerTests(unittest.TestCase):
                 result = subprocess.run(["node", "--check", str(target)], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_marginal_match_needs_second_frame_before_attendance(self):
+        sid = db.create_student("Marginal Match", "2010-01-01", "12A1")
+        res = {"match": True, "student_id": sid, "full_name": "Marginal Match",
+               "class_name": "12A1", "confidence": 0.40}
+        session = f"marginal-{sid}"
+        first = self.server.record_results([dict(res)], session_id=session)
+        self.assertEqual(first["matched"], 0)
+        self.assertEqual(first["confirming"]["student_id"], sid)
+        self.assertEqual(first["confirming"]["hits"], 1)
+        second = self.server.record_results([dict(res)], session_id=session)
+        self.assertEqual(second["matched"], 1)
+        self.assertFalse(second["already"])
+        third = self.server.record_results([dict(res)], session_id=session)
+        self.assertEqual(third["matched"], 1)
+        self.assertTrue(third["already"])
+
+    def test_confident_match_records_on_first_frame(self):
+        sid = db.create_student("Confident Match", "2010-01-01", "12A1")
+        res = {"match": True, "student_id": sid, "full_name": "Confident Match",
+               "class_name": "12A1", "confidence": 0.20}
+        out = self.server.record_results([dict(res)], session_id=f"direct-{sid}")
+        self.assertEqual(out["matched"], 1)
+        self.assertFalse(out["already"])
+
+    def test_capture_marginal_match_needs_confirmation(self):
+        self.server.SETTINGS["push_token"] = ""
+        sid = db.create_student("Endpoint Marginal", "2010-01-01", "12A1")
+        res = {"match": True, "student_id": sid, "full_name": "Endpoint Marginal",
+               "class_name": "12A1", "confidence": 0.40, "score": 0.9,
+               "face_size": 120, "blur": 300}
+        jpeg = cv2.imencode(".jpg", np.zeros((64, 64, 3), np.uint8))[1].tobytes()
+        session = f"endpoint-{sid}"
+        with patch.object(self.engine, "process", return_value=([dict(res)], None)):
+            first = self.client.post(
+                f"/api/esp32/frame?capture=1&brief=1&session_id={session}",
+                data=jpeg, content_type="image/jpeg")
+            second = self.client.post(
+                f"/api/esp32/frame?capture=1&brief=1&session_id={session}",
+                data=jpeg, content_type="image/jpeg")
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.json["matched"], 0)
+        self.assertEqual(first.json["confirming"]["hits"], 1)
+        self.assertEqual(second.json["matched"], 1)
+        self.assertFalse(second.json["already"])
+
     def test_capture_never_reuses_preview_result(self):
         self.server.SETTINGS["push_token"] = ""
         jpeg = cv2.imencode(".jpg", np.zeros((64, 64, 3), np.uint8))[1].tobytes()
@@ -278,6 +324,90 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(response.json["count"], 0)
         self.assertNotIn("results", response.json)
         process.assert_called_once()
+
+    def test_save_camera_frame_as_sample_bypasses_person_guard(self):
+        sid = db.create_student("Camera Sample", "2010-01-01", "12A1")
+        jpeg = cv2.imencode(".jpg", np.zeros((64, 64, 3), np.uint8))[1].tobytes()
+        payload = {"student_id": sid, "images": [
+            "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()]}
+        out = {"saved": 1, "faces": 1, "skipped": 0, "unusable": 0,
+               "duplicates": 0, "write_failed": 0, "different": 0}
+        with patch.object(self.engine, "add_samples", return_value=out) as add:
+            response = self.client.post("/api/samples/from-frame", json=payload)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["saved"], 1)
+        self.assertEqual(add.call_args.args[0], sid)
+        self.assertTrue(add.call_args.kwargs.get("force"))
+
+
+class GalleryGuardTests(unittest.TestCase):
+    """Chặn thư viện mẫu bị trộn người (nguyên nhân nhận nhầm hàng loạt)."""
+
+    def setUp(self):
+        self.matcher = face_engine.FaceMatcher(0.42, False)
+        self.matcher.sample_max_dist = 0.42
+
+    @staticmethod
+    def _unit(seed):
+        rng = np.random.default_rng(seed)
+        vector = rng.normal(size=128).astype(np.float32)
+        return vector / np.linalg.norm(vector)
+
+    @staticmethod
+    def _near(base, seed=0, amount=0.03):
+        rng = np.random.default_rng(seed)
+        vector = base + amount * rng.normal(size=base.shape).astype(np.float32)
+        return vector / np.linalg.norm(vector)
+
+    def _gallery(self, sid, vectors):
+        self.matcher.gallery = {sid: np.asarray(vectors, np.float32)}
+        self.matcher.sample_counts = {sid: len(vectors)}
+
+    def test_same_person_is_not_conflict(self):
+        base = self._unit(1)
+        self._gallery(1, [base])
+        self.assertFalse(self.matcher.sample_conflict(1, self._near(base)))
+
+    def test_different_person_is_conflict(self):
+        self._gallery(1, [self._unit(1)])
+        self.assertTrue(self.matcher.sample_conflict(1, self._unit(2)))
+
+    def test_conflict_inside_same_upload_batch(self):
+        base = self._unit(3)
+        self._gallery(1, [])
+        self.assertTrue(self.matcher.sample_conflict(1, self._unit(4), [base]))
+        self.assertFalse(self.matcher.sample_conflict(1, self._near(base), [base]))
+
+    def test_zero_disables_check(self):
+        self.matcher.sample_max_dist = 0
+        self.assertFalse(self.matcher.sample_conflict(1, self._unit(5), [self._unit(6)]))
+
+    def test_gallery_groups_flags_mixed_people(self):
+        base = self._unit(7)
+        groups = self.matcher._gallery_groups({1: [
+            ("000.jpg", base, None),
+            ("001.jpg", self._near(base, 1), None),
+            ("002.jpg", self._unit(8), None),
+        ]})
+        self.assertEqual(sorted(sorted(group) for group in groups[1]),
+                         [["000.jpg", "001.jpg"], ["002.jpg"]])
+
+    def test_gallery_groups_accepts_180_degree_variant(self):
+        base = self._unit(9)
+        groups = self.matcher._gallery_groups({1: [
+            ("000.jpg", base, None),
+            ("001.jpg", self._unit(10), base),   # bản 180° trùng mẫu 000
+        ]})
+        self.assertEqual(groups, {})
+
+    def test_consistent_gallery_has_no_warning(self):
+        base = self._unit(11)
+        groups = self.matcher._gallery_groups({1: [
+            ("000.jpg", base, None),
+            ("001.jpg", self._near(base, 2), None),
+            ("002.jpg", self._near(base, 3), None),
+        ]})
+        self.assertEqual(groups, {})
 
 
 class DeveloperClientTests(unittest.TestCase):

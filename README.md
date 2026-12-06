@@ -300,7 +300,7 @@ và giờ dùng **JetBrains Mono**.
 
 ### Chống nhận nhầm khi có nhiều người
 
-Năm lớp bảo vệ, đều **ưu tiên báo "Chưa nhận diện" còn hơn đoán sai**:
+Bảy lớp bảo vệ khi nhận diện, đều **ưu tiên báo "Chưa nhận diện" còn hơn đoán sai**:
 
 1. **Ngưỡng riêng từng người** — suy từ độ giống nhau giữa các mẫu của chính họ.
 2. **Biên so với ứng viên thứ hai** — gần bằng nhau (`MATCH_MARGIN`) thì không chốt.
@@ -311,19 +311,53 @@ Năm lớp bảo vệ, đều **ưu tiên báo "Chưa nhận diện" còn hơn �
    có dưới ngưỡng.
 5. **Cổng độ nét** (`RECOGNIZE_BLUR_MIN`, mặc định 15) — mặt nhoè do rung/mất nét
    cũng không chốt tên.
+6. **Cổng tin cậy detector** (`RECOGNIZE_MIN_SCORE`, mặc định 0.35) — khi
+   `DETECT_SCORE` hạ xuống 0.1 để không bỏ sót mặt, detector có thể trả về ô rác
+   (rèm, bóng đèn, khung cửa) chỉ với score 0.1–0.3. Các ô đó vẫn hiện trên
+   preview nhưng không được chốt tên.
+7. **Xác nhận qua nhiều khung** (`RECORD_CONFIRM`, mặc định 2) — chỉ một khung
+   khớp *sát ngưỡng* (0.34–0.42) thì chưa ghi điểm danh; phải lặp lại cùng học
+   sinh ở khung thứ hai trong cùng phiên 15s. Khớp đủ chắc
+   (`RECORD_DIRECT_DIST`, mặc định 0.34) thì ghi ngay.
 
-Hai cổng 4–5 chỉ chặn **chốt tên/ghi điểm danh**, không chặn phát hiện khuôn mặt,
+Các cổng 4–7 chỉ chặn **chốt tên/ghi điểm danh**, không chặn phát hiện khuôn mặt,
 nên preview vẫn vẽ ô đỏ "Chưa nhận diện" bình thường.
+
+Ngoài ra, khi **đăng ký mẫu**, ảnh mới phải giống mẫu đã có
+(`SAMPLE_MAX_DIST`, mặc định 0.42); ảnh của người khác bị từ chối thay vì lưu
+vào hồ sơ. Lúc huấn luyện lại, server in cảnh báo nếu thư viện mẫu của một học
+sinh tách thành nhiều nhóm — dấu hiệu hồ sơ đã lẫn ảnh người khác:
+
+```
+[face] CANH BAO id=1: thu vien mau co 2 nhom khac nhau (...)
+```
+
+Nếu một người khác vẫn được nhận diện thành học sinh, kiểm tra thư mục
+`data/faces/<id>/`: ảnh lạ phải được chuyển ra ngoài (ví dụ
+`data/faces_quarantine/<id>/`) rồi khởi động lại server để huấn luyện lại.
+
+**Nếu ảnh selfie không khớp với camera** (cùng một người nhưng khác thiết bị,
+ống kính, góc chụp — khoảng cách thực tế có thể ~0.5): mở trang debug `:5001`,
+bấm nút trên ESP32, đưa đúng người vào giữa khung, chọn học sinh ở mục
+"Lưu khung preview làm mẫu" rồi lưu 2–3 lần ở các góc/khoảng cách khác nhau.
+Ảnh camera được thêm vào gallery với cổng `SAMPLE_MAX_DIST` được bỏ qua
+(thao tác chủ động của developer), giúp nhận diện đúng ở điều kiện thực tế.
+Sau khi thêm, cảnh báo "thư viện mẫu có 2 nhóm" có thể xuất hiện — đó là bình
+thường nếu một nhóm là ảnh selfie và một nhóm là ảnh camera của cùng một người;
+chỉ cần kiểm tra tên file để chắc không có ảnh người khác.
 
 **Khi nghi nhận nhầm**, đọc log console của server (chỉ in ở đợt quét 15s):
 
 ```
-[scan sess_1234] KHOP id=7 Nguyen Van An dist=0.381 size=143 blur=210
-[scan sess_1234] BO id=7 ly_do=small dist=0.402 size=51 blur=180
+[scan sess_1234] CHO  id=7 Nguyen Van An hits=1/2 dist=0.402 score=0.91 size=143 blur=210
+[scan sess_1234] KHOP id=7 Nguyen Van An dist=0.398 score=0.93 size=145 blur=214
+[scan sess_1234] BO   id=7 ly_do=score dist=0.451 score=0.18 size=51 blur=180
 ```
 
 - `dist` càng nhỏ càng giống (cùng người thường ≤ 0.34).
-- `ly_do=small|blur` = ứng viên bị cổng chất lượng loại (không ghi điểm danh).
+- `score` là độ tin cậy của detector YuNet (0..1); mặt thật thường ≥ 0.6.
+- `KHOP` = đã ghi điểm danh; `CHO hits=1/2` = đang chờ khung xác nhận, **chưa ghi**.
+- `ly_do=small|blur|score` = ứng viên bị cổng chất lượng loại (không ghi điểm danh).
 - Nếu thấy `dist` của người lạ nằm sát ngưỡng (0.36–0.42) trong nhiều khung →
   **giảm** `MATCH_THRESHOLD` (vd 0.38) và/hoặc **tăng** `RECOGNIZE_MIN_FACE`.
 - Nếu học sinh thật bị bỏ qua với `ly_do=small` → giảm `RECOGNIZE_MIN_FACE`

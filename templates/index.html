@@ -141,6 +141,15 @@
         <button class="ok sm" id="btnTestCapture" type="button">Nhận diện + điểm danh</button>
       </div>
       <div id="tResult" class="hint" style="margin-top:10px" role="status"></div>
+      <div class="row" style="margin-top:12px">
+        <label for="tStudent">Lưu khung preview làm mẫu cho:</label>
+        <select id="tStudent" style="min-width:190px"></select>
+        <button class="ghost sm" id="btnSaveSample" type="button">Lưu khung này làm mẫu</button>
+      </div>
+      <p class="hint">Bấm nút trên ESP32, đưa đúng người vào giữa khung rồi lưu
+        2–3 lần ở góc/khoảng cách khác nhau. Ảnh camera cùng domain với lúc
+        điểm danh, giúp nhận diện ổn định hơn ảnh selfie (cùng người nhưng
+        khác thiết bị có thể lệch ~0.5).</p>
     </div>
 
     <div class="panel">
@@ -163,6 +172,14 @@
           <input type="number" id="cfRecSize" min="16" max="400" step="1"></div>
         <div class="field"><label for="cfRecBlur">Độ nét tối thiểu để chốt tên</label>
           <input type="number" id="cfRecBlur" min="0" max="500" step="1"></div>
+        <div class="field"><label for="cfRecScore">Điểm tin cậy detector tối thiểu để chốt tên (0–1)</label>
+          <input type="number" id="cfRecScore" min="0" max="1" step="0.01"></div>
+        <div class="field"><label for="cfSampleMax">Khoảng cách tối đa khi thêm ảnh mẫu (0 = tắt)</label>
+          <input type="number" id="cfSampleMax" min="0" max="2" step="0.01"></div>
+        <div class="field"><label for="cfRecordDirect">Khoảng cách đủ chắc để ghi điểm danh ngay</label>
+          <input type="number" id="cfRecordDirect" min="0" max="2" step="0.01"></div>
+        <div class="field"><label for="cfRecordConfirm">Số khung khớp cần xác nhận để ghi điểm danh</label>
+          <input type="number" id="cfRecordConfirm" min="1" max="30" step="1"></div>
         <div class="field"><label for="cfConfirm">Khung liên tiếp mới chốt tên</label>
           <input type="number" id="cfConfirm" min="1" max="30" step="1"></div>
         <div class="field"><label for="cfAge">Khung mất detect vẫn giữ track</label>
@@ -383,11 +400,17 @@ function runTest(capture) {
         (r.confirming ? ' (đang xác nhận)' : ''));
     });
     if (capture) {
-      lines.push(d.matched
-        ? ('→ Điểm danh: ' + d.full_name + ' — ' +
-           (d.already ? 'ĐÃ điểm danh buổi này rồi (không tính thêm)' :
-            ('ghi nhận buổi ' + d.session + ' (' + d.session_name + ')')))
-        : '→ Không điểm danh (không nhận diện được ai).');
+      if (d.matched) {
+        lines.push('→ Điểm danh: ' + d.full_name + ' — ' +
+          (d.already ? 'ĐÃ điểm danh buổi này rồi (không tính thêm)' :
+           ('ghi nhận buổi ' + d.session + ' (' + d.session_name + ')')));
+      } else if (d.confirming) {
+        lines.push('→ Chưa điểm danh: ' + d.confirming.full_name + ' mới khớp ' +
+          d.confirming.hits + '/' + d.confirming.need +
+          ' khung — cần thêm khung xác nhận (chống nhận nhầm).');
+      } else {
+        lines.push('→ Không điểm danh (không nhận diện được ai).');
+      }
     }
     $('tResult').innerHTML = lines.map(esc).join('<br>');
     toast('Chạy xong', false);
@@ -398,12 +421,43 @@ function runTest(capture) {
 $('btnTestOnly').addEventListener('click', function () { runTest(false); });
 $('btnTestCapture').addEventListener('click', function () { runTest(true); });
 
+/* Lưu khung camera làm mẫu (bổ sung domain ESP32-CAM cho gallery). */
+function loadSampleStudents() {
+  api('/api/debug/students').then(function (d) {
+    var cur = $('tStudent').value;
+    $('tStudent').innerHTML = (d.students || []).map(function (s) {
+      return '<option value="' + s.id + '">' + esc(s.full_name) + ' · ' +
+        esc(s.class_name) + ' (' + s.samples + ' mẫu)</option>';
+    }).join('');
+    if (cur && $('tStudent').querySelector('option[value="' + cur + '"]')) {
+      $('tStudent').value = cur;
+    }
+  }).catch(function () {});
+}
+$('btnSaveSample').addEventListener('click', function () {
+  var sid = parseInt($('tStudent').value, 10);
+  if (!sid) { toast('Chưa có học sinh để lưu mẫu', true); return; }
+  grabFrame().then(function (img) {
+    return api('/api/samples/from-frame', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({student_id: sid, images: [img]})
+    });
+  }).then(function (d) {
+    toast('Đã lưu mẫu cho ' + d.student.full_name + ' · tổng ' +
+      d.student.samples + ' ảnh', false);
+    loadSampleStudents();
+  }).catch(function (e) { toast(e.message, true); });
+});
+loadSampleStudents();
+
 /* ---------------- CẤU HÌNH NHẬN DIỆN ---------------- */
 var CFG_FIELDS = [
   ['cfFps', 'process_fps'], ['cfJpeg', 'jpeg_quality'],
   ['cfScore', 'detect_score'], ['cfMin', 'min_face_size'],
   ['cfThresh', 'match_threshold'], ['cfMargin', 'match_margin'],
   ['cfRecSize', 'recognize_min_face'], ['cfRecBlur', 'recognize_blur_min'],
+  ['cfRecScore', 'recognize_min_score'], ['cfSampleMax', 'sample_max_dist'],
+  ['cfRecordDirect', 'record_direct_dist'], ['cfRecordConfirm', 'record_confirm'],
   ['cfConfirm', 'track_confirm'], ['cfAge', 'track_max_age'],
   ['cfSmooth', 'track_smooth']
 ];

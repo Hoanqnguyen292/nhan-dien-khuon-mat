@@ -32,7 +32,12 @@ DEFAULTS = {
     
     "recognize_min_face": 64,    
     "recognize_blur_min": 15.0,  
+    "recognize_min_score": 0.35,  # điểm tin cậy detector tối thiểu để chốt tên
     "sample_dedup": 0.12,         
+    # Khoảng cách tối đa từ ảnh mẫu mới tới mẫu đã có để coi là CÙNG NGƯỜI.
+    # Cùng người thường <= 0.34; người khác thường >= 0.5 (đo trên máy này:
+    # một người khác giới thiệu vào hồ sơ cũ cách mẫu thật 0.496). Đặt 0 để tắt.
+    "sample_max_dist": 0.42,
     "augment_flip": True,        
    
     "light_norm": True,
@@ -48,6 +53,11 @@ DEFAULTS = {
 
 INT_KEYS = ("min_face_size", "detect_width", "detect_every", "feature_every",
             "sample_min", "track_confirm", "track_max_age", "recognize_min_face")
+
+# Chỉ dùng bản xoay 90/180/270° để nhận diện khi nó TỐT HƠN RÕ RỆT bản thẳng.
+# Nếu không, một mặt người lạ có embedding xoay 180° tình cờ gần gallery cũng
+# bị chốt tên oan (đã gặp với ảnh selfie: thẳng 0.45, xoay 0.376).
+ROTATE_MIN_GAIN = 0.10
 STR_KEYS = ("track_backend",)
 
 CASCADE_NAME = "haarcascade_frontalface_default.xml"
@@ -414,9 +424,11 @@ class FaceMatcher:
         self._sf = None
         self._lbph = None
         self.light_norm = bool(DEFAULTS["light_norm"])   # cân bằng sáng trước khi trích
+        self.sample_max_dist = float(DEFAULTS["sample_max_dist"])
         self.gallery = {}              # sid -> ndarray (n, 128) đã chuẩn hoá
         self.gallery_gray = {}         # sid -> list ảnh xám (đường LBPH)
         self.per_person = {}           # sid -> ngưỡng riêng
+        self.gallery_warnings = {}     # sid -> các nhóm mẫu khác nhau (cảnh báo)
         self.sample_counts = {}
         self._trained = False
         try:
@@ -475,6 +487,8 @@ class FaceMatcher:
         db.init_db()      # bảng phải tồn tại (để engine dùng được ngoài server.py)
         known = {int(s["id"]) for s in db.list_students()}
         vectors, grays, counts, base_vectors = {}, {}, {}, {}
+        base_items = {}   # sid -> [(tên file, vector gốc, vector xoay 180°)]
+
         if db.FACE_DIR.exists():
             for folder in sorted(db.FACE_DIR.iterdir()):
                 if not folder.is_dir():
@@ -488,6 +502,7 @@ class FaceMatcher:
                           " nay trong DB) -> bo qua, khong nap vao gallery")
                     continue
                 vlist, glist, alist = [], [], []
+                items = []
                 photo_stems = set()
                 for path in sorted(folder.glob("*.jpg")):
                     img = cv2.imread(str(path))
@@ -507,6 +522,7 @@ class FaceMatcher:
                             _as_sface_input(cv2.rotate(img, cv2.ROTATE_180)))
                         if emb180 is not None:
                             alist.append(emb180)
+                        items.append((path.name, emb, emb180))
                     else:
                         glist.append(cv2.resize(
                             cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), LBPH_SIZE))
@@ -517,13 +533,16 @@ class FaceMatcher:
                     # `base_vectors` giữ mẫu gốc để tính ngưỡng riêng chính xác.
                     vectors[sid] = np.asarray(alist, np.float32)
                     base_vectors[sid] = np.asarray(vlist, np.float32)
+                    base_items[sid] = items
                 elif glist:
                     grays[sid] = glist
                 counts[sid] = len(photo_stems)
 
+        warnings = self._gallery_groups(base_items)
         with self._lock:
             self.gallery, self.gallery_gray = vectors, grays
             self.sample_counts = counts
+            self.gallery_warnings = warnings
             self._trained = bool(vectors or grays)
             if self._lbph is not None and grays:
                 self._lbph = _new_lbph()
@@ -532,8 +551,62 @@ class FaceMatcher:
                     np.array([sid for sid, lst in grays.items() for _ in lst]))
             self.per_person = self._compute_adaptive(base_vectors)
 
+        for sid, groups in warnings.items():
+            desc = " | ".join(
+                ", ".join(g[:4]) + ("..." if len(g) > 4 else "") for g in groups)
+            print(f"[face] CANH BAO id={sid}: thu vien mau co {len(groups)} nhom "
+                  f"khac nhau ({desc}) — co the da lan nguoi khac; cung co the "
+                  f"chi la anh selfie vs anh camera cua cung mot nguoi. "
+                  f"Hay kiem tra lai")
+
         for st in db.list_students():          # đồng bộ số mẫu với DB
             db.set_sample_count(st["id"], counts.get(st["id"], 0))
+
+    def _gallery_groups(self, base_items) -> dict:
+        """Phát hiện thư viện mẫu bị trộn nhiều người.
+
+        Nối hai mẫu nếu khoảng cách cosin (bỏ qua chiều 0°/180°) <=
+        `sample_max_dist`. Một học sinh bình thường chỉ có 1 nhóm; từ 2 nhóm
+        trở lên nghĩa là có ảnh của người khác (hoặc ảnh quá tệ) lọt vào.
+        """
+        max_dist = float(self.sample_max_dist)
+        out = {}
+        if max_dist <= 0:
+            return out
+        for sid, items in base_items.items():
+            n = len(items)
+            if n < 2:
+                continue
+            parent = list(range(n))
+
+            def find(x):
+                while parent[x] != x:
+                    parent[x] = parent[parent[x]]
+                    x = parent[x]
+                return x
+
+            def union(a, b):
+                ra, rb = find(a), find(b)
+                if ra != rb:
+                    parent[rb] = ra
+
+            for i in range(n):
+                _ni, ei, ei180 = items[i]
+                for j in range(i + 1, n):
+                    _nj, ej, ej180 = items[j]
+                    d = float(1.0 - ei @ ej)
+                    if ej180 is not None:
+                        d = min(d, float(1.0 - ei @ ej180))
+                    if ei180 is not None:
+                        d = min(d, float(1.0 - ei180 @ ej))
+                    if d <= max_dist:
+                        union(i, j)
+            comps = {}
+            for i, item in enumerate(items):
+                comps.setdefault(find(i), []).append(item[0])
+            if len(comps) > 1:
+                out[int(sid)] = sorted(comps.values(), key=len, reverse=True)
+        return out
 
     def _compute_adaptive(self, gallery=None) -> dict:
         """Ngưỡng riêng = trung bình + 2.5 * độ lệch của khoảng cách nội bộ.
@@ -597,6 +670,20 @@ class FaceMatcher:
         with self._lock:
             return int(self.sample_counts.get(int(sid), 0)) > 0
 
+    def sample_conflict(self, sid, emb, batch=()) -> bool:
+        """Ảnh mẫu mới có phải NGƯỜI KHÁC với hồ sơ hiện tại không.
+
+        Dùng để chặn tải lẫn ảnh người khác vào một học sinh (gallery bị trộn):
+        ảnh mới phải cách mẫu đã có (hoặc ảnh trước trong cùng lô) không quá
+        `sample_max_dist`. `batch` là các vector đã nhận trong cùng lần tải lên.
+        """
+        max_dist = float(self.sample_max_dist)
+        if max_dist <= 0 or emb is None:
+            return False
+        if self.has_samples(sid) and self.dedup_distance(sid, emb) > max_dist:
+            return True
+        return any(1.0 - float(previous @ emb) > max_dist for previous in batch)
+
     def match_gray(self, gray):
         """Đường LBPH: trả (sid, khoảng_cách)."""
         with self._lock:
@@ -615,6 +702,8 @@ class FaceMatcher:
                 "adaptive": bool(self.per_person),
                 "identities": len(self.gallery) + len(self.gallery_gray),
                 "faces_loaded": int(sum(self.sample_counts.values())),
+                # sid -> các nhóm ảnh mẫu khác nhau (rỗng = thư viện nhất quán)
+                "gallery_warnings": {str(k): v for k, v in self.gallery_warnings.items()},
             }
 
 
@@ -851,6 +940,7 @@ class FaceEngine:
         self.cfg.update({k: v for k, v in overrides.items() if k in DEFAULTS})
         self.detector = FaceDetector(self.cfg["detect_score"], self.cfg["min_face_size"])
         self.matcher = FaceMatcher(float(threshold), self.cfg["adaptive_threshold"])
+        self.matcher.sample_max_dist = float(self.cfg["sample_max_dist"])
         self.sample_lock = threading.RLock()  # tuần tự ghi ảnh và nạp lại thư viện
         self.tracker = FaceTracker(self.cfg)
         self.cfg["match_threshold"] = self.matcher.threshold
@@ -908,6 +998,9 @@ class FaceEngine:
                 self.detector.score_thresh = new
             elif key == "min_face_size":
                 self.detector.min_face_size = new
+            elif key == "sample_max_dist":
+                self.matcher.sample_max_dist = new
+                need_retrain = True     # tính lại cảnh báo thư viện bị trộn
             elif key == "track_backend":
                 self.tracker.set_backend(new)
             changed.append(key)
@@ -988,13 +1081,21 @@ class FaceEngine:
         gray = crop if crop.ndim == 2 else cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
         return side, _sharpness(gray)
 
-    def _quality_reject(self, frame, box):
-        """Lý do KHÔNG đủ tin cậy để chốt tên: "small" | "blur" | None (đạt)."""
+    def _quality_reject(self, frame, box, score=None):
+        """Lý do KHÔNG đủ tin cậy để chốt tên: "small" | "blur" | "score" | None.
+
+        `score` là độ tin cậy của detector (0..1). Khi DETECT_SCORE hạ thấp để
+        không bỏ sót mặt, detector có thể trả về ô rác (bóng đèn, rèm, khung
+        cửa...) chỉ với score 0.1-0.3. Các ô đó vẫn hiện trên preview nhưng
+        KHÔNG được chốt tên/ghi điểm danh.
+        """
         side, blur = self.face_quality(frame, box)
         if side < float(self.cfg["recognize_min_face"]):
             return "small"
         if blur < float(self.cfg["recognize_blur_min"]):
             return "blur"
+        if score is not None and float(score) < float(self.cfg["recognize_min_score"]):
+            return "score"
         return None
 
     # so khớp
@@ -1169,15 +1270,24 @@ class FaceEngine:
         chosen = self._resolve_frame(sorted(ranked_by.items()))
 
         # Không khớp ai -> thử xoay mặt. Chỉ khi có ảnh gốc để căn lại khuôn mặt.
+        # Chỉ nhận bản xoay khi nó TỐT HƠN RÕ RỆT bản thẳng (ROTATE_MIN_GAIN):
+        # nếu không, mặt người lạ có embedding xoay 180° tình cờ gần gallery
+        # cũng bị chốt tên oan.
         if frame is not None and len(chosen) < len(dets):
             added = False
             for i, d in enumerate(dets):
                 if i in chosen:
                     continue
                 ranked = self._rotated_ranking(frame, d)
-                if ranked:
-                    ranked_by[i] = ranked
-                    added = True
+                if not ranked:
+                    continue
+                upright = ranked_by.get(i)
+                upright_dist = upright[0][1] if upright else None
+                if (upright_dist is not None
+                        and ranked[0][1] + ROTATE_MIN_GAIN > upright_dist):
+                    continue
+                ranked_by[i] = ranked
+                added = True
             if added:
                 chosen = self._resolve_frame(sorted(ranked_by.items()))
 
@@ -1195,10 +1305,11 @@ class FaceEngine:
                      "face_size": int(round(side)),
                      "blur": round(blur, 1) if frame is not None else
                              (round(self._blur_of(gray, d.box), 1) if gray is not None else None)}
-            # Chống nhận nhầm người lạ: mặt quá nhỏ/mờ thì KHÔNG chốt tên,
-            # dù khoảng cách cosin có dưới ngưỡng. Giữ lại candidate_id + dist
-            # để soi log, nhưng match=False nên không ghi điểm danh.
-            reject = self._quality_reject(frame, d.box)
+            # Chống nhận nhầm người lạ: mặt quá nhỏ/mờ hoặc detector quá thiếu
+            # tin cậy thì KHÔNG chốt tên, dù khoảng cách cosin có dưới ngưỡng.
+            # Giữ lại candidate_id + dist để soi log, nhưng match=False nên
+            # không ghi điểm danh.
+            reject = self._quality_reject(frame, d.box, d.score)
             if match and reject:
                 match = False
                 extra["reject"] = reject
@@ -1303,23 +1414,28 @@ class FaceEngine:
         crop = bgr[max(0, y):y + h, max(0, x):x + w]
         return _as_sface_input(crop) if crop.size else None
 
-    def add_samples(self, student_id: int, frames, face_index=None) -> dict:
+    def add_samples(self, student_id: int, frames, face_index=None,
+                    force: bool = False) -> dict:
         """Lưu mẫu mặt cho một người từ các khung hình.
 
         - Chọn đúng người cần đăng ký khi ảnh có nhiều mặt (ưu tiên vùng giữa khung).
-        - Bỏ mẫu quá nhỏ, quá mờ, hoặc gần trùng mẫu cũ hay mẫu vừa lưu.
+        - Bỏ mẫu quá nhỏ, quá mờ, gần trùng mẫu cũ, hoặc KHÁC NGƯỜI với mẫu
+          đã có (chặn trường hợp tải lẫn ảnh của người khác vào một học sinh).
+        - `force=True` chỉ dùng cho thao tác CHỦ ĐỘNG "lưu khung camera làm
+          mẫu": ảnh selfie và ảnh ESP32-CAM của cùng một người có thể cách
+          nhau ~0.5, nên bỏ qua cổng khác-người. Vẫn giữ cổng mờ/nhỏ/trùng.
         - Trả số ảnh đã lưu, số ảnh có mặt dùng được và lý do các ảnh bị bỏ.
         """
         with self.sample_lock:
-            return self._add_samples(student_id, frames, face_index)
+            return self._add_samples(student_id, frames, face_index, force)
 
-    def _add_samples(self, student_id, frames, face_index):
+    def _add_samples(self, student_id, frames, face_index, force=False):
         sid = int(student_id)
         folder = db.FACE_DIR / str(sid)
         folder.mkdir(parents=True, exist_ok=True)
         dedup, blur_min = float(self.cfg["sample_dedup"]), float(self.cfg["blur_min"])
         flip = bool(self.cfg["augment_flip"])
-        saved = unusable = duplicates = write_failed = 0
+        saved = unusable = duplicates = write_failed = different = 0
         batch_vectors = []
         # Giữ index tăng dần ngay cả khi clean_gallery đã chuyển vài file đi.
         stems = (p.stem.removesuffix("_flip") for p in folder.glob("*.jpg"))
@@ -1343,6 +1459,12 @@ class FaceEngine:
                 unusable += 1
                 continue
             emb = self.matcher.embed(sample)
+            # Ảnh mới phải giống mẫu đã có (và các ảnh trước trong cùng lô);
+            # gallery đã có cả bản 0° và 180° nên không lo lệch chiều.
+            # `force` bỏ qua cổng này cho khung camera do developer chủ động lưu.
+            if not force and self.matcher.sample_conflict(sid, emb, batch_vectors):
+                different += 1
+                continue
             if emb is not None and dedup > 0 and (
                 self.matcher.dedup_distance(sid, emb) < dedup
                 or any(1.0 - float(previous @ emb) < dedup for previous in batch_vectors)
@@ -1369,9 +1491,11 @@ class FaceEngine:
 
         if saved:
             self.retrain()
-        return {"faces": saved + duplicates + write_failed, "saved": saved,
-                "skipped": unusable + duplicates + write_failed, "unusable": unusable,
-                "duplicates": duplicates, "write_failed": write_failed}
+        return {"faces": saved + duplicates + write_failed + different,
+                "saved": saved,
+                "skipped": unusable + duplicates + write_failed + different,
+                "unusable": unusable, "duplicates": duplicates,
+                "write_failed": write_failed, "different": different}
 
     def diagnose_sample(self, frame) -> dict:
         """Vì sao ảnh này không dùng làm mẫu được — CHỈ gọi khi đăng ký thất bại.

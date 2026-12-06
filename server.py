@@ -180,6 +180,20 @@ SETTINGS = {
                                       DEFAULTS["recognize_min_face"], int),
     "recognize_blur_min": _env_number("RECOGNIZE_BLUR_MIN",
                                       DEFAULTS["recognize_blur_min"]),
+    # Điểm tin cậy detector tối thiểu để chốt tên. Tách khỏi DETECT_SCORE:
+    # DETECT_SCORE thấp để preview không bỏ sót mặt, còn ngưỡng này chặn ô rác
+    # (score 0.1-0.3) khỏi việc ghi điểm danh.
+    "recognize_min_score": _env_number("RECOGNIZE_MIN_SCORE",
+                                       DEFAULTS["recognize_min_score"]),
+    # Khoảng cách tối đa để một ảnh mẫu mới được coi là CÙNG NGƯỜI với mẫu đã
+    # có. Chặn việc tải lẫn ảnh người khác vào hồ sơ (gallery bị trộn).
+    "sample_max_dist": _env_number("SAMPLE_MAX_DIST",
+                                   DEFAULTS["sample_max_dist"]),
+    # Ghi điểm danh cần bằng chứng nhiều khung: khớp "chắc" (<= RECORD_DIRECT_DIST)
+    # thì 1 khung là đủ; khớp sát ngưỡng thì phải lặp lại RECORD_CONFIRM khung
+    # trong cùng phiên 15s. Chặn trường hợp 1 khung nhiễu (0.36-0.42) ghi oan.
+    "record_direct_dist": _env_number("RECORD_DIRECT_DIST", 0.34),
+    "record_confirm": _env_number("RECORD_CONFIRM", 2, int),
     "track_confirm": _env_number("TRACK_CONFIRM", DEFAULTS["track_confirm"], int),
     "track_max_age": _env_number("TRACK_MAX_AGE", DEFAULTS["track_max_age"], int),
     "track_smooth": _env_number("TRACK_SMOOTH", DEFAULTS["track_smooth"]),
@@ -236,6 +250,8 @@ engine.configure(
     adaptive_threshold=SETTINGS["adaptive_threshold"],
     recognize_min_face=SETTINGS["recognize_min_face"],
     recognize_blur_min=SETTINGS["recognize_blur_min"],
+    recognize_min_score=SETTINGS["recognize_min_score"],
+    sample_max_dist=SETTINGS["sample_max_dist"],
     track_confirm=SETTINGS["track_confirm"],
     track_max_age=SETTINGS["track_max_age"],
     track_smooth=SETTINGS["track_smooth"],
@@ -445,6 +461,9 @@ def _gallery_ids() -> int:
 
 scan_sessions_lock = threading.Lock()
 scan_sessions = {}
+# Phiên đang chờ xác nhận: session_id -> {"counts": {sid: n}, "created_at": t}
+# Chỉ dùng cho khớp "sát ngưỡng" (RECORD_DIRECT_DIST < dist <= MATCH_THRESHOLD).
+scan_pending = {}
 
 # Rate limiter cho đăng nhập (in-memory, per IP)
 LOGIN_RATE_LIMIT = 5      # tối đa 5 lần
@@ -484,6 +503,10 @@ def _cleanup_scan_sessions():
         to_del = [sid for sid, data in scan_sessions.items() if now - data.get("created_at", 0) > 60.0]
         for sid in to_del:
             del scan_sessions[sid]
+        stale = [sid for sid, data in scan_pending.items()
+                 if now - data.get("created_at", 0) > 60.0]
+        for sid in stale:
+            del scan_pending[sid]
 
 
 def record_results(results, session_id=None):
@@ -508,7 +531,14 @@ def record_results(results, session_id=None):
 
 
 def _record_results_locked(results, session_id):
-    """Phần xử lý thực sự, được gọi với lock đã nắm (nếu có session_id)."""
+    """Phần xử lý thực sự, được gọi với lock đã nắm (nếu có session_id).
+
+    Một khung KHÔNG đủ để ghi điểm danh nếu khoảng cách chỉ sát ngưỡng:
+      - dist <= RECORD_DIRECT_DIST (mặc định 0.34) -> đủ chắc, ghi ngay.
+      - ngược lại -> cộng vào bộ đếm của phiên; đủ RECORD_CONFIRM khung khớp
+        cùng một học sinh mới ghi. Nhờ vậy khung nhiễu lẻ tẻ (0.36-0.42) không
+        thể ghi oan một suất điểm danh.
+    """
     summary = {
         "matched": 0,
         "already": False,
@@ -530,31 +560,79 @@ def _record_results_locked(results, session_id):
             res["session_recorded"] = True
             return res
 
+    # Gom các kết quả khớp (mỗi học sinh 1 lần trong khung), giữ thứ tự.
+    matches, seen = [], set()
     for r in results:
         if not r.get("match"):
             continue
         sid = r.get("student_id")
         name = (r.get("full_name") or "").strip()
-        if not sid or not name:
+        if not sid or not name or sid in seen:
             continue
-        try:
-            info = db.add_log(sid, name, r.get("class_name"), r.get("confidence"))
-        except Exception as exc:  # noqa: BLE001
-            print(f"[log] khong ghi diem danh cho id={sid}: {exc}")
-            continue
-        if not summary["matched"]:
-            summary.update(
-                matched=1,
-                already=not info.get("first", False),
-                full_name=name,
-                class_name=r.get("class_name") or "",
-                session=int(info.get("session") or 0),
-                session_name=db.SESSION_NAMES.get(int(info.get("session") or 0), ""),
-                session_recorded=True,
-            )
-            if session_id:
-                scan_sessions[session_id] = {**summary, "created_at": time.time()}
-            break
+        seen.add(sid)
+        matches.append((sid, name, r))
+    if not matches:
+        return summary
+
+    direct = None
+    if not session_id:
+        # Firmware cũ không gửi session_id -> giữ hành vi cũ: khung đầu ghi luôn.
+        direct = matches[0]
+    else:
+        # Chỉ áp dụng ngưỡng "chắc" cho SFace (thang cosin 0..2). LBPH dùng
+        # thang 0..150 nên 0.34 vô nghĩa -> tắt shortcut, luôn cần xác nhận.
+        strict = (float(SETTINGS["record_direct_dist"])
+                  if engine.matcher.metric == "cosine" else 0.0)
+        need = max(1, int(SETTINGS["record_confirm"]))
+        pending = scan_pending.setdefault(
+            session_id, {"counts": {}, "created_at": time.time()})
+
+        # 1) Khớp đủ chắc -> ghi ngay, không cần chờ thêm khung.
+        for sid, name, r in matches:
+            dist = r.get("confidence")
+            if dist is None or (strict > 0 and float(dist) <= strict):
+                direct = (sid, name, r)
+                break
+
+        # 2) Khớp sát ngưỡng -> đếm qua nhiều khung trong cùng phiên.
+        if direct is None:
+            for sid, name, r in matches:
+                pending["counts"][sid] = int(pending["counts"].get(sid, 0)) + 1
+                if pending["counts"][sid] >= need:
+                    direct = (sid, name, r)
+                    break
+
+        # 3) Chưa đủ bằng chứng: trả matched=0 kèm thông tin đang chờ để log.
+        if direct is None:
+            best_sid = max(pending["counts"], key=lambda s: pending["counts"][s])
+            best_name = next((n for s, n, _r in matches if s == best_sid), "")
+            summary["confirming"] = {
+                "student_id": best_sid,
+                "full_name": best_name,
+                "hits": int(pending["counts"][best_sid]),
+                "need": need,
+            }
+            return summary
+
+    sid, name, r = direct
+    try:
+        info = db.add_log(sid, name, r.get("class_name"), r.get("confidence"))
+    except Exception as exc:  # noqa: BLE001
+        print(f"[log] khong ghi diem danh cho id={sid}: {exc}")
+        return summary
+    summary.update(
+        matched=1,
+        already=not info.get("first", False),
+        recorded_student_id=sid,
+        full_name=name,
+        class_name=r.get("class_name") or "",
+        session=int(info.get("session") or 0),
+        session_name=db.SESSION_NAMES.get(int(info.get("session") or 0), ""),
+        session_recorded=True,
+    )
+    if session_id:
+        scan_sessions[session_id] = {**summary, "created_at": time.time()}
+        scan_pending.pop(session_id, None)
     return summary
 
 
@@ -1048,6 +1126,10 @@ CONFIG_KEYS = (
     "match_margin",
     "recognize_min_face",
     "recognize_blur_min",
+    "recognize_min_score",
+    "sample_max_dist",
+    "record_direct_dist",
+    "record_confirm",
     "track_confirm",
     "track_max_age",
     "track_smooth",
@@ -1063,6 +1145,8 @@ ENGINE_KEYS = (
     "match_margin",
     "recognize_min_face",
     "recognize_blur_min",
+    "recognize_min_score",
+    "sample_max_dist",
     "track_confirm",
     "track_max_age",
     "track_smooth",
@@ -1109,6 +1193,10 @@ def _set_config_locked():
         "match_margin": float,
         "recognize_min_face": int,
         "recognize_blur_min": float,
+        "recognize_min_score": float,
+        "sample_max_dist": float,
+        "record_direct_dist": float,
+        "record_confirm": int,
         "track_confirm": int,
         "track_max_age": int,
         "track_smooth": float,
@@ -1120,6 +1208,8 @@ def _set_config_locked():
         "jpeg_quality": (1, 100), "detect_score": (0, 1),
         "min_face_size": (16, 300), "match_margin": (0, 1),
         "recognize_min_face": (16, 400), "recognize_blur_min": (0, 500),
+        "recognize_min_score": (0, 1), "sample_max_dist": (0, 2),
+        "record_direct_dist": (0, 2), "record_confirm": (1, 30),
         "track_confirm": (1, 30), "track_max_age": (1, 60),
         "track_smooth": (0, 1),
     }
@@ -1270,11 +1360,13 @@ def _sample_hint(diag: dict) -> str:
 def _sample_upload_response(data, images, out, student, **fields):
     upload = {"received": data["_sent"], "saved": out["saved"],
               "unreadable": data["_undecodable"], "unusable": out["unusable"],
-              "duplicates": out["duplicates"], "write_failed": out["write_failed"]}
+              "duplicates": out["duplicates"], "write_failed": out["write_failed"],
+              "different": out.get("different", 0)}
     result = {"upload": upload, "skipped": out["skipped"]}
     note = f"Đã lưu {upload['saved']}/{upload['received']} ảnh."
     reasons = {"unreadable": "không đọc được", "unusable": "không đủ rõ để lấy mẫu",
-               "duplicates": "gần trùng", "write_failed": "không ghi được trên máy chủ"}
+               "duplicates": "gần trùng", "write_failed": "không ghi được trên máy chủ",
+               "different": "khác người với mẫu đã có / ảnh đầu trong lần tải lên"}
     rejected = [f"{upload[key]} ảnh {label}" for key, label in reasons.items() if upload[key]]
     if rejected:
         note += " Bỏ qua: " + ", ".join(rejected) + "."
@@ -1282,6 +1374,13 @@ def _sample_upload_response(data, images, out, student, **fields):
     if not out["saved"]:
         if out["write_failed"]:
             return jsonify(ok=False, error=note + " Hãy thử tải lên lại.", **result), 500
+        if out.get("different"):
+            return jsonify(
+                ok=False,
+                error=note + " Các ảnh không cùng một người với mẫu đã có "
+                             "(hoặc ảnh đầu trong lần tải lên) — kiểm tra lại "
+                             "đúng người trước khi tải lên.",
+                **result), 422
         if not out["duplicates"]:
             hint = _sample_hint(engine.diagnose_sample(images[0]))
             return jsonify(ok=False, error=f"{note} Ảnh đầu tiên đọc được: {hint}.", **result), 422
@@ -1441,23 +1540,77 @@ def api_recognize():
     return jsonify(resp)
 
 
-def _log_scan_frame(results, session_id=None):
+@cam_app.get("/api/debug/students")
+def api_debug_students():
+    """Danh sách học sinh cho công cụ lưu mẫu từ camera (chỉ developer)."""
+    return jsonify({"ok": True, "students": [
+        {"id": s["id"], "full_name": s["full_name"],
+         "class_name": s.get("class_name") or "",
+         "samples": int(s.get("samples") or 0)}
+        for s in db.list_students()
+    ]})
+
+
+@cam_app.post("/api/samples/from-frame")
+def api_sample_from_frame():
+    """Lưu khung camera hiện tại làm mẫu cho một học sinh (chỉ developer).
+
+    Ảnh selfie và ảnh ESP32-CAM của CÙNG một người có thể cách nhau ~0.5 do
+    khác ống kính/góc/ánh sáng. Vì vậy thao tác chủ động này bỏ qua cổng
+    `sample_max_dist` (vẫn kiểm tra mặt nhỏ/mờ/trùng) để bổ sung mẫu đúng
+    domain của camera, giúp nhận diện ổn định lúc điểm danh.
+    """
+    images, data = collect_images(limit=1)
+    try:
+        sid = int(data.get("student_id"))
+    except (TypeError, ValueError):
+        return err("Thiếu student_id")
+    if not images:
+        return err("Thiếu ảnh — hãy bấm 'Dùng khung preview' khi camera đang chạy")
+    if not db.get_student(sid):
+        return err("Học sinh không tồn tại", 404)
+    with engine.sample_lock:
+        out = engine.add_samples(sid, images, force=True)
+        if out["saved"]:
+            reset_identity_state()
+        student = db.get_student(sid)
+    if not out["saved"]:
+        return jsonify(ok=False,
+                       error="Không lưu được mẫu — mặt quá nhỏ/mờ hoặc trùng mẫu cũ.",
+                       **out), 422
+    return jsonify(ok=True, student=student, **out)
+
+
+def _log_scan_frame(results, session_id=None, summary=None):
     """In log chẩn đoán cho từng khung của đợt quét 15s.
 
-    Chỉ in khi CÓ mặt khớp hoặc CÓ ứng viên bị cổng chất lượng loại -> đúng
-    những trường hợp cần soi khi nghi nhận nhầm người lạ. Kèm dist (cosin,
-    càng nhỏ càng giống), kích thước mặt và độ nét.
+    Chỉ in khi CÓ mặt khớp, CÓ ứng viên bị cổng chất lượng loại, hoặc đang chờ
+    xác nhận qua nhiều khung -> đúng những trường hợp cần soi khi nghi nhận
+    nhầm người lạ. Kèm dist (cosin, càng nhỏ càng giống), score của detector,
+    kích thước mặt và độ nét.
     """
+    summary = summary or {}
+    conf = summary.get("confirming") or {}
     for r in results:
         tag = f"[scan {session_id or '-'}]"
         if r.get("match"):
-            print(f"{tag} KHOP id={r.get('student_id')} {r.get('full_name')} "
-                  f"dist={r.get('confidence')} size={r.get('face_size')} "
-                  f"blur={r.get('blur')}")
+            if summary.get("recorded_student_id") == r.get("student_id"):
+                print(f"{tag} KHOP id={r.get('student_id')} {r.get('full_name')} "
+                      f"dist={r.get('confidence')} score={r.get('score')} "
+                      f"size={r.get('face_size')} blur={r.get('blur')}")
+            elif conf.get("student_id") == r.get("student_id"):
+                print(f"{tag} CHO id={r.get('student_id')} {r.get('full_name')} "
+                      f"hits={conf.get('hits')}/{conf.get('need')} "
+                      f"dist={r.get('confidence')} score={r.get('score')} "
+                      f"size={r.get('face_size')} blur={r.get('blur')}")
+            else:
+                print(f"{tag} MATCH id={r.get('student_id')} {r.get('full_name')} "
+                      f"dist={r.get('confidence')} score={r.get('score')} "
+                      f"(khong ghi)")
         elif r.get("candidate_id"):
             print(f"{tag} BO id={r.get('candidate_id')} ly_do={r.get('reject')} "
-                  f"dist={r.get('candidate_dist')} size={r.get('face_size')} "
-                  f"blur={r.get('blur')}")
+                  f"dist={r.get('candidate_dist')} score={r.get('score')} "
+                  f"size={r.get('face_size')} blur={r.get('blur')}")
 
 
 # esp32 frame
@@ -1565,8 +1718,9 @@ def api_esp32_frame():
         # Nếu POST khác đã đưa khung mới vào hub thì không thay kết quả của nó.
         if hub["frame"] is img:
             hub["results"] = results
-    _log_scan_frame(results, session_id)
-    resp.update(record_results(results, session_id=session_id))
+    summary = record_results(results, session_id=session_id)
+    _log_scan_frame(results, session_id, summary)
+    resp.update(summary)
     response = jsonify(resp)
     response.headers["Server-Timing"] = (
         f"upload_decode;dur={(decoded - started) * 1000:.1f}, "
