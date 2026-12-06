@@ -916,7 +916,6 @@ static void applyResult(const char *json) {
     Serial.println("[RES] Loi camera");
   } else if (!strcmp(status, "neterr")) {
     Serial.println("[RES] Loi mang/server");
-    Serial.println("[RES] Loi mang/server");
   }
 }
 
@@ -971,6 +970,7 @@ static void pollUdp() {
       prefs.putString("camip", camIp);
       resultHttpClose();
       streamStop();
+      haveSeq = false;
       Serial.printf("[DISC] SCAN tu IP moi -> cap nhat camera: %s\n", camIp);
     }
 
@@ -1015,6 +1015,8 @@ static bool discoverCam(uint16_t waitMs) {
         camIp[sizeof(camIp) - 1] = '\0';
         prefs.putString("camip", camIp);
         resultHttpClose();
+        streamStop();
+        haveSeq = false;
         Serial.printf("[DISC] Tim thay ESP32-CAM: %s\n", camIp);
       }
       return true;
@@ -1113,6 +1115,7 @@ static void handleSerialLine(char *line) {
       prefs.putString("camip", camIp);
       resultHttpClose();
       streamStop();
+      haveSeq = false;
       Serial.printf("[CFG] Dat IP cam: %s\n", camIp);
     } else {
       Serial.println("[CFG] IP khong hop le");
@@ -1721,6 +1724,7 @@ void loop() {
       standbyShown = true;
     }
   }
+  if (!udpReady) udpReady = (udp.begin(DISC_PORT) == 1);
 
   // ---------------- Thong bao quet tu ESP32-CAM (UDP) ----------------
   pollUdp();

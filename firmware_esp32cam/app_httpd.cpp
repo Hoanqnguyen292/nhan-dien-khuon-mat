@@ -14,7 +14,7 @@
 #include "esp_http_server.h"
 #include "esp_timer.h"
 #include "esp_system.h"      // esp_restart() khi luu cau hinh mang xong
-#include "esp_heap_caps.h"   // heap_caps_malloc: buffer chia se khung hinh (PSRAM)
+#include "esp_heap_caps.h"   // bo dem gui MJPEG trong PSRAM
 #include "esp_camera.h"
 #include "img_converters.h"
 #include "fb_gfx.h"
@@ -30,7 +30,6 @@
 #include <lwip/tcp.h>
 #include <sys/time.h>
 #include <freertos/FreeRTOS.h>
-#include <freertos/semphr.h>
 
 #if defined(ARDUINO_ARCH_ESP32) && defined(CONFIG_ARDUHAL_ESP_LOG)
 #include "esp32-hal-log.h"
@@ -91,15 +90,9 @@ extern int g_button_pin;             // GPIO nut nhan (-1 = tat che do nut nhan)
 bool camWake();                      // bat camera (init lai neu can) -> false = loi
 void camSleep();                     // giu nguyen camera (no-op, xem .ino)
 
-// Khung hinh moi nhat cua dot quet nut (dinh nghia trong .ino).
-// Khi g_is_scanning = true, stream :81 doc ban copy nay thay vi goi
-// esp_camera_fb_get() -> khong tranh frame voi nhan dien khuon mat.
+// Uu tien nut nhan khi lay khung; stream van tu chup trong luc POST len server.
 extern volatile bool g_is_scanning;
-extern uint8_t *g_share_buf;
-extern size_t g_share_cap;
-extern volatile size_t g_share_len;
-extern volatile uint32_t g_share_seq;
-extern SemaphoreHandle_t g_share_mux;
+extern volatile bool g_scan_needs_frame;
 
 // Ket qua nhan dien gan nhat (dinh nghia trong .ino) — cho man LCD ESP32-C3.
 // Man LCD chi DOC ket qua tu day: GET /result -> JSON.
@@ -288,13 +281,9 @@ static esp_err_t stream_handler(httpd_req_t *req) {
   // phai dat lai false.
   g_stream_active = true;
 
-  camera_fb_t *fb = NULL;
-  struct timeval _timestamp;
   esp_err_t res = ESP_OK;
-  size_t _jpg_buf_len = 0;
-  uint8_t *_jpg_buf = NULL;
-  uint8_t *tx_buf = NULL;       // copy khung chia se truoc khi send (khong giu mutex)
-  uint32_t last_share_seq = 0;
+  uint8_t *tx_buf = NULL;
+  size_t tx_cap = 0;
   char part_buf[192];
 
   static int64_t last_frame = 0;
@@ -319,89 +308,57 @@ static esp_err_t stream_handler(httpd_req_t *req) {
 #endif
 
   while (true) {
-    // ---- Uu tien TU CHUP khung (giong che do xem binh thuong) ------------
-    // Truoc day: khi dang quet, stream CHI doc ban copy tu g_share_buf. Neu
-    // ben do khong cap nhat (hoac cap nhat cham) thi stream dung im -> man
-    // hinh CYD khong co hinh, trong khi /scan (khong quet) van co hinh.
-    // Nay: tu chup truoc nhu binh thuong; chi khi camera dang bi task quet
-    // giu (fb = NULL) moi dung khung chia se lam phuong an du phong.
-    fb = esp_camera_fb_get();
-
-    if (!fb && g_share_buf && g_share_mux && g_share_len > 0) {
-      if (g_share_seq != last_share_seq) {
-        if (!tx_buf) {
-          tx_buf = (uint8_t *)heap_caps_malloc(g_share_cap,
-                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-          if (!tx_buf) tx_buf = (uint8_t *)malloc(g_share_cap);
-        }
-        if (tx_buf && xSemaphoreTake(g_share_mux, pdMS_TO_TICKS(200)) == pdTRUE) {
-          size_t len = g_share_len;
-          if (len > g_share_cap) len = g_share_cap;
-          memcpy(tx_buf, g_share_buf, len);
-          uint32_t seq = g_share_seq;
-          xSemaphoreGive(g_share_mux);
-
-          struct timeval tv;
-          gettimeofday(&tv, NULL);
-          size_t hlen = snprintf(part_buf, sizeof(part_buf), _STREAM_PART,
-                                 (unsigned)len, (int)tv.tv_sec, (int)tv.tv_usec);
-          res = httpd_resp_send_chunk(req, part_buf, hlen);
-          if (res == ESP_OK) {
-            res = httpd_resp_send_chunk(req, (const char *)tx_buf, len);
-          }
-          if (res != ESP_OK) {
-            log_e("Send shared frame failed");
-            break;
-          }
-          last_share_seq = seq;
-          continue;
-        }
-      }
+    if (g_scan_needs_frame) {
       vTaskDelay(pdMS_TO_TICKS(10));
       continue;
     }
 
+    camera_fb_t *fb = esp_camera_fb_get();
     if (!fb) {
-      // Trong dot quet, task quet co the dang giu camera -> thu lai, KHONG
-      // ngat stream (ngat stream lam man hinh CYD mat hinh giua chung).
       if (g_is_scanning) {
         vTaskDelay(pdMS_TO_TICKS(15));
         continue;
       }
       log_e("Camera capture failed");
       res = ESP_FAIL;
-    } else {
-      _timestamp.tv_sec = fb->timestamp.tv_sec;
-      _timestamp.tv_usec = fb->timestamp.tv_usec;
-      if (fb->format != PIXFORMAT_JPEG) {
-        bool jpeg_converted = frame2jpg(fb, 80, &_jpg_buf, &_jpg_buf_len);
-        esp_camera_fb_return(fb);
-        fb = NULL;
-        if (!jpeg_converted) {
-          log_e("JPEG compression failed");
-          res = ESP_FAIL;
+      break;
+    }
+
+    struct timeval timestamp = fb->timestamp;
+    uint8_t *jpg = NULL;
+    size_t _jpg_buf_len = 0;
+    if (fb->format == PIXFORMAT_JPEG) {
+      _jpg_buf_len = fb->len;
+      if (_jpg_buf_len > tx_cap) {
+        uint8_t *grown = (uint8_t *)heap_caps_realloc(tx_buf, _jpg_buf_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!grown) grown = (uint8_t *)realloc(tx_buf, _jpg_buf_len);
+        if (grown) {
+          tx_buf = grown;
+          tx_cap = _jpg_buf_len;
         }
-      } else {
-        _jpg_buf_len = fb->len;
-        _jpg_buf = fb->buf;
       }
+      if (_jpg_buf_len && _jpg_buf_len <= tx_cap) {
+        memcpy(tx_buf, fb->buf, _jpg_buf_len);
+        jpg = tx_buf;
+      }
+    } else if (!frame2jpg(fb, 80, &jpg, &_jpg_buf_len)) {
+      res = ESP_FAIL;
+    }
+    // Chi co mot frame buffer: tra truoc khi gui TCP (may xem cham se khong giu camera).
+    esp_camera_fb_return(fb);
+    if (!jpg) {
+      log_e("Cannot prepare JPEG for streaming");
+      res = ESP_FAIL;
     }
     if (res == ESP_OK) {
       // boundary + header goi chung trong 1 lan send (truoc kia la 2 lan)
-      size_t hlen = snprintf(part_buf, sizeof(part_buf), _STREAM_PART, (unsigned)_jpg_buf_len, (int)_timestamp.tv_sec, (int)_timestamp.tv_usec);
+      size_t hlen = snprintf(part_buf, sizeof(part_buf), _STREAM_PART, (unsigned)_jpg_buf_len, (int)timestamp.tv_sec, (int)timestamp.tv_usec);
       res = httpd_resp_send_chunk(req, part_buf, hlen);
     }
     if (res == ESP_OK) {
-      res = httpd_resp_send_chunk(req, (const char *)_jpg_buf, _jpg_buf_len);
+      res = httpd_resp_send_chunk(req, (const char *)jpg, _jpg_buf_len);
     }
-    if (fb) {
-      esp_camera_fb_return(fb);
-      fb = NULL;
-      _jpg_buf = NULL;
-    } else if (_jpg_buf) {
-      free(_jpg_buf);
-      _jpg_buf = NULL;
-    }
+    if (jpg != tx_buf) free(jpg);
     if (res != ESP_OK) {
       log_e("Send frame failed");
       break;
@@ -423,10 +380,7 @@ static esp_err_t stream_handler(httpd_req_t *req) {
     );
   }
 
-  if (tx_buf) {
-    free(tx_buf);
-    tx_buf = NULL;
-  }
+  free(tx_buf);
 
   g_stream_active = false;   // loop stream da ket thuc -> camSleep() phep chay lai
 

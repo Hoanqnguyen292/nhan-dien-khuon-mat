@@ -32,6 +32,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 import database as db                                        # noqa: E402
 from face_engine import DEFAULTS, FaceEngine                # noqa: E402
+from developer_client import developer_session              # noqa: E402
 
 
 #tiện ích
@@ -115,7 +116,7 @@ def tune_offline(engine):
 
 
 #  live
-def tune_live(engine, url, frames, interval, owner_center):
+def tune_live(engine, url, frames, interval, owner_center, portal_url=None):
     """Đo trên luồng camera: in khoảng cách tới ứng viên gần nhất và thứ hai."""
     import requests
 
@@ -123,9 +124,11 @@ def tune_live(engine, url, frames, interval, owner_center):
     lower = engine.matcher.threshold
     engine.matcher.threshold = 10.0           # tháo ngưỡng để thấy mọi ứng viên
     per_face = []
+    client = None
     try:
+        client = developer_session(url, portal_url)
         for k in range(frames):
-            r = requests.get(f"{url}/api/frame.jpg", timeout=10)
+            r = client.get(f"{url.rstrip('/')}/api/frame.jpg", timeout=10)
             if not r.ok:
                 print(f"  [{k + 1}/{frames}] {r.status_code}: {r.text[:80]}")
                 return None
@@ -154,10 +157,12 @@ def tune_live(engine, url, frames, interval, owner_center):
                       f"{name:<22} gần nhất={best_d:.3f}  "
                       f"thứ hai={second_d:.3f}{tag}")
             time.sleep(interval)
-    except requests.RequestException as exc:
+    except (requests.RequestException, RuntimeError) as exc:
         print(f"  Không lấy được khung hình: {exc}")
         return None
     finally:
+        if client is not None:
+            client.close()
         engine.matcher.threshold = lower
 
     if not per_face:
@@ -185,7 +190,8 @@ def main():
     ap.add_argument("--live", action="store_true",
                     help="đo thêm trên luồng camera (cần server đang chạy)")
     ap.add_argument("--url", default="http://127.0.0.1:5001",
-                    help="địa chỉ cổng CAMERA (xem CAMERA_PORT trong .env)")
+                     help="địa chỉ cổng CAMERA (xem CAMERA_PORT trong .env)")
+    ap.add_argument("--portal-url", default=None, help="cổng đăng nhập (mặc định từ PORT trong .env)")
     ap.add_argument("--frames", type=int, default=20, help="số khung lấy từ camera")
     ap.add_argument("--interval", type=float, default=0.8, help="giây nghỉ giữa 2 khung")
     ap.add_argument("--owner-center", action="store_true",
@@ -211,7 +217,7 @@ def main():
 
     tune_offline(engine)
     if args.live:
-        tune_live(engine, args.url, args.frames, args.interval, args.owner_center)
+        tune_live(engine, args.url, args.frames, args.interval, args.owner_center, args.portal_url)
     print("\nGhi vào .env:  MATCH_THRESHOLD = <giá trị gợi ý>\n"
           "Hoặc đổi trực tiếp:  curl -X POST /api/config "
           "-H 'Content-Type: application/json' -d '{\"match_threshold\": 0.42}'")

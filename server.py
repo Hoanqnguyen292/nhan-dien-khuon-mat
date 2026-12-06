@@ -27,6 +27,7 @@ import base64
 import csv
 import hmac
 import io
+import math
 import os
 import secrets
 import shutil
@@ -147,8 +148,9 @@ for _a in (cam_app, portal):
 def _env_number(name, default, cast=float):
     raw = (os.getenv(name) or "").strip()
     try:
-        return cast(raw) if raw else cast(default)
-    except (TypeError, ValueError):
+        value = cast(raw) if raw else cast(default)
+        return value if math.isfinite(value) else cast(default)
+    except (TypeError, ValueError, OverflowError):
         return cast(default)
 
 
@@ -236,6 +238,8 @@ engine.configure(
     recognize_blur_min=SETTINGS["recognize_blur_min"],
     track_confirm=SETTINGS["track_confirm"],
     track_max_age=SETTINGS["track_max_age"],
+    track_smooth=SETTINGS["track_smooth"],
+    track_backend=SETTINGS["track_backend"],
     track_enabled=SETTINGS["track_enabled"],
 )
 if threshold_migrated:
@@ -322,8 +326,9 @@ def _home_path() -> str:
 
 
 # frame hub
+_CAPTURE_PENDING = object()
 hub_lock = threading.Lock()
-hub = {"frame": None, "ts": 0.0, "source": "none"}
+hub = {"frame": None, "ts": 0.0, "source": "none", "results": None}
 out_lock = threading.Lock()
 output = {"jpeg": None, "ts": 0.0, "results": [], "source": "none", "age": 0.0}
 
@@ -393,16 +398,14 @@ def esp32_refresh_state() -> dict:
     }
 
 
-def set_frame(frame, source: str):
+def set_frame(frame, source: str, results=None):
     with hub_lock:
-        hub["frame"] = frame
-        hub["ts"] = time.time()
-        hub["source"] = source
+        hub.update(frame=frame, ts=time.time(), source=source, results=results)
 
 
 def get_hub():
     with hub_lock:
-        return hub["frame"], hub["ts"], hub["source"]
+        return hub["frame"], hub["ts"], hub["source"], hub["results"]
 
 
 def placeholder_frame(title="Đang chờ tín hiệu camera...", subtitle=""):
@@ -558,18 +561,24 @@ def _record_results_locked(results, session_id):
 def process_loop():
     """Vòng xử lý nhận diện cho PREVIEW (debug). KHÔNG điểm danh ở đây —
     điểm danh chỉ xảy ra khi capture (bấm nút ESP32) để xem camera không tự chấm."""
+    last_ts = 0.0
     while True:
         try:
             t0 = time.time()
-            frame, ts, source = get_hub()
-            if frame is None or time.time() - ts > 5.0:
-                time.sleep(0.2)
+            frame, ts, source, results = get_hub()
+            if frame is None or ts == last_ts or results is _CAPTURE_PENDING or t0 - ts > 5.0:
+                time.sleep(0.05)
                 continue
-            # track=True: ô vuông mượt, giữ ID qua các khung mất dặt -> nhãn ổn định
-            results, annotated = engine.process(frame.copy(), draw=True, track=True)
+            annotated = frame.copy()
+            if results is None:
+                results, annotated = engine.process(annotated, draw=True, track=True)
+            else:
+                # POST điểm danh đã nhận diện chính khung này; preview chỉ cần vẽ.
+                engine.draw_results(annotated, results)
             ok, buf = cv2.imencode(
                 ".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, SETTINGS["jpeg_quality"]]
             )
+            last_ts = ts
             if ok:
                 with out_lock:
                     output.update(
@@ -596,8 +605,8 @@ def process_loop():
 def on_phone_frame(frame):
     """Nhận khung từ luồng PULL (điện thoại hoặc ESP32 :81/stream).
 
-    Ưu tiên nguồn ESP32 PUSH: nếu ESP32 vừa POST < 5s thì bỏ khung phone để
-    không giẫm lên khung ESP32 (2 nguồn chạy cùng lúc sẽ tranh nhau trong hub).
+    Ưu tiên nguồn ESP32 PUSH: nếu ESP32 vừa POST < 5s thì bỏ khung PULL để
+    không giẫm lên ảnh và kết quả nhận diện của khung vừa tải lên.
     Nguồn PULL trỏ tới ESP32 (:81/stream) thì vẫn ghi nhãn 'esp32' cho đúng.
     """
     url = (SETTINGS.get("stream_url") or "").lower()
@@ -606,13 +615,10 @@ def on_phone_frame(frame):
     is_esp32_pull = ":81/stream" in url or ":81/capture" in url
     source = "esp32" if is_esp32_pull else "phone"
     with hub_lock:
-        # ESP32 PUSH đang tươi (< 5s) mà nguồn PULL lại là phone -> nhường.
-        if source == "phone" and hub["source"] == "esp32":
-            if time.time() - esp32_state.get("last_ts", 0.0) < 5.0:
-                return
-        hub["frame"] = frame
-        hub["ts"] = time.time()
-        hub["source"] = source
+        now = time.time()
+        if now - esp32_state["last_ts"] < ESP32_PUSH_ALIVE_S:
+            return
+        hub.update(frame=frame, ts=now, source=source, results=None)
 
 
 camera = PhoneCamera(on_frame=on_phone_frame)
@@ -892,7 +898,7 @@ def _valid_date(value, fallback=None):
 # Chỉ TÀI KHOẢN DEVELOPER mới xem/điều khiển được trang camera (preview là công
 # cụ debug, không phải luồng điểm danh). Ngoại lệ: /api/ping (sức khoẻ),
 # /api/esp32/heartbeat (kiểm tra hoạt động), /api/esp32/frame (ESP32 gửi ảnh 15s).
-_OPEN_CAM_PATHS = ("/api/ping", "/api/esp32/frame", "/api/esp32/heartbeat")
+_OPEN_CAM_PATHS = ("/api/ping", "/healthz", "/api/esp32/frame", "/api/esp32/heartbeat")
 
 
 @cam_app.before_request
@@ -1004,11 +1010,11 @@ def healthz():
         with db._lock, db._conn() as conn:
             conn.execute("SELECT 1").fetchone()
         # Check engine
-        engine_ok = engine.trained or True  # trained=False is OK (chua co hoc sinh)
+        engine_status = "ok" if engine.trained else "not_trained"
         return jsonify({
             "ok": True,
             "db": "ok",
-            "engine": "ok" if engine_ok else "not_trained",
+            "engine": engine_status,
             "timestamp": datetime.now().isoformat()
         })
     except Exception as e:
@@ -1019,7 +1025,7 @@ def healthz():
 @cam_app.get("/api/frame.jpg")
 def api_raw_frame():
     """Khung hình NGUYÊN GỐC từ camera (chưa khoanh vùng) — để debug."""
-    frame, ts, _source = get_hub()
+    frame, ts, _, _ = get_hub()
     if frame is None or time.time() - ts > 5.0:
         return err("Chưa có khung hình từ camera", 503)
     ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, SETTINGS["jpeg_quality"]])
@@ -1063,6 +1069,7 @@ ENGINE_KEYS = (
     "track_backend",
     "track_enabled",
 )
+_config_lock = threading.RLock()
 
 
 @cam_app.get("/api/config")
@@ -1081,15 +1088,16 @@ def get_config():
 @cam_app.post("/api/config")
 def set_config():
     """Đổi cấu hình -> áp dụng ngay vào bộ nhớ + ghi lại file .env."""
-    data = request.get_json(silent=True) or {}
-    updated = {}
+    with _config_lock:
+        return _set_config_locked()
 
-    if "stream_url" in data:
-        url = (data.get("stream_url") or "").strip()
-        if url != SETTINGS["stream_url"]:
-            SETTINGS["stream_url"] = url
-            updated["STREAM_URL"] = url
-        camera.set_url(url, restart=bool(data.get("restart")))
+
+def _set_config_locked():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return err("Cấu hình phải là một đối tượng JSON")
+    updated = {}
+    pending = {}
 
     casts = {
         "process_fps": float,
@@ -1101,40 +1109,80 @@ def set_config():
         "match_margin": float,
         "recognize_min_face": int,
         "recognize_blur_min": float,
-        "track_confirm": float,
+        "track_confirm": int,
         "track_max_age": int,
         "track_smooth": float,
         "track_enabled": bool,
+    }
+    bounds = {
+        "process_fps": (1, 60), "log_interval": (0, 86400),
+        "match_threshold": (0, 2 if engine.matcher.metric == "cosine" else 1000),
+        "jpeg_quality": (1, 100), "detect_score": (0, 1),
+        "min_face_size": (16, 300), "match_margin": (0, 1),
+        "recognize_min_face": (16, 400), "recognize_blur_min": (0, 500),
+        "track_confirm": (1, 30), "track_max_age": (1, 60),
+        "track_smooth": (0, 1),
     }
     for key, cast in casts.items():
         if key not in data or data.get(key) in (None, ""):
             continue
         try:
-            value = cast(data[key])
-        except (TypeError, ValueError):
+            raw = data[key]
+            if cast is bool:
+                if isinstance(raw, str):
+                    raw = raw.strip().lower()
+                    if raw not in ("1", "true", "yes", "on", "0", "false", "no", "off"):
+                        raise ValueError()
+                    value = raw in ("1", "true", "yes", "on")
+                elif isinstance(raw, bool) or raw in (0, 1):
+                    value = bool(raw)
+                else:
+                    raise ValueError()
+            else:
+                number = float(raw)
+                low, high = bounds[key]
+                if isinstance(raw, bool) or not math.isfinite(number) or not low <= number <= high:
+                    raise ValueError()
+                if cast is int and not number.is_integer():
+                    raise ValueError()
+                value = cast(number)
+        except (TypeError, ValueError, OverflowError):
             return err(f"Giá trị {key} không hợp lệ")
-        if key == "track_enabled" and isinstance(data[key], str):
-            value = data[key].strip().lower() in ("1", "true", "yes", "on")
-        if value != SETTINGS[key]:
-            SETTINGS[key] = value
-            updated[key.upper()] = value
+        pending[key] = value
     if "track_backend" in data and data["track_backend"]:
         backend = str(data["track_backend"]).strip().lower()
-        if backend != SETTINGS["track_backend"]:
-            SETTINGS["track_backend"] = backend
-            updated["TRACK_BACKEND"] = backend
+        if backend not in ("medianflow", "kcf", "csrt", "none"):
+            return err("track_backend không hợp lệ")
+        pending["track_backend"] = backend
+    if "stream_url" in data:
+        raw = data["stream_url"]
+        if raw is not None and not isinstance(raw, str):
+            return err("stream_url không hợp lệ")
+        url = (raw or "").strip()
+        if any(c in url for c in ("\r", "\n", "\x00")):
+            return err("stream_url không hợp lệ")
+        pending["stream_url"] = url
+
+    # Chỉ áp dụng sau khi TOÀN BỘ payload hợp lệ.
+    updated = {key.upper(): value for key, value in pending.items() if value != SETTINGS[key]}
+    if updated:
+        try:
+            save_env(**updated)
+        except OSError:
+            current_app.logger.exception("Cannot persist configuration")
+            return err("Không ghi được file cấu hình", 500)
+    SETTINGS.update(pending)
+    if "stream_url" in pending:
+        camera.set_url(SETTINGS["stream_url"], restart=bool(data.get("restart")))
 
     # đẩy xuống engine (đổi ngưỡng/nguyên tắc khớp thì huấn luyện lại ngưỡng riêng)
     engine_changed = engine.configure(
         **{k: SETTINGS[k] for k in ENGINE_KEYS if k in SETTINGS}
     )
-    if "match_threshold" in updated and "match_threshold" not in engine_changed:
+    if "MATCH_THRESHOLD" in updated and "match_threshold" not in engine_changed:
         engine.threshold = SETTINGS["match_threshold"]  # cần retrain lại ngưỡng riêng
-    if "track_enabled" in updated and not SETTINGS["track_enabled"]:
+    if "TRACK_ENABLED" in updated and not SETTINGS["track_enabled"]:
         engine.reset_tracker()
-    if updated:
-        save_env(**updated)
-
     return jsonify(
         {
             "ok": True,
@@ -1419,6 +1467,7 @@ def api_esp32_frame():
 
     * ?capture=1&session_id=...: ESP32-CAM truyền ảnh liên tục trong 15s sau khi nhấn nút.
       Server nhận diện và ghi nhận điểm danh tối đa 1 LẦN cho phiên 15s đó.
+      ?brief=1 bỏ danh sách results khỏi phản hồi cho firmware, vẫn trả count.
     * POST liên tục (không capture): chỉ cập nhật hub cho preview, trả kết quả
       CACHED của process_loop (5ms) — không inference, không điểm danh.
     """
@@ -1429,6 +1478,8 @@ def api_esp32_frame():
         if not hmac.compare_digest(auth_token, push_token):
             return err("Unauthorized: invalid ESP32 token", 401)
 
+    started = time.perf_counter()
+    want_capture = request.args.get("capture") in ("1", "true", "yes")
     ctype = (request.content_type or "").lower()
     img = None
     if "image/jpeg" in ctype or "application/octet-stream" in ctype:
@@ -1452,13 +1503,13 @@ def api_esp32_frame():
     if img is None:
         return err("Không đọc được ảnh JPEG (cần image/jpeg, "
                    "multipart field 'file'/'images', hoặc MJPEG)")
+    decoded = time.perf_counter()
     now = time.time()
     prev_ts = esp32_state.get("last_ts", 0.0)
-    set_frame(img, "esp32")
     esp32_state["last_ts"] = now
     esp32_state["count"] += 1
+    set_frame(img, "esp32", _CAPTURE_PENDING if want_capture else None)
 
-    want_capture = request.args.get("capture") in ("1", "true", "yes")
     session_id = (request.args.get("session_id") or "").strip()
     if want_capture:
         # Chỉ ghi timestamp: cờ is_scanning được SUY RA từ last_scan_ts
@@ -1487,9 +1538,9 @@ def api_esp32_frame():
                         "full_name": "", "class_name": "", "session": 0,
                         "session_name": "", "ids": _gallery_ids()})
 
-    # capture=1 (điểm danh) hoặc sync=1 (yêu cầu realtime): dùng cached nếu fresh để tránh double inference
+    # Chỉ preview được dùng kết quả từ khung trước; điểm danh phải xét ảnh của POST này.
     use_cached = False
-    if not want_sync:
+    if not want_capture and not want_sync:
         with out_lock:
             cached_results = [dict(r) for r in output["results"]]
             cached_age = time.time() - output["ts"] if output["ts"] else float("inf")
@@ -1502,13 +1553,27 @@ def api_esp32_frame():
         # Nhận diện đồng bộ cho đúng ảnh vừa nhận
         results, _annotated = engine.process(img, draw=False, track=False)
 
-    if want_capture:
-        _log_scan_frame(results, session_id)
     esp32_state["last_count"] = len(results)
-    resp = {"ok": True, "results": results, "count": len(results), "cached": use_cached}
-    if want_capture:
-        resp.update(record_results(results, session_id=session_id))
-    return jsonify(resp)
+    resp = {"ok": True, "count": len(results), "cached": use_cached}
+    if not want_capture or request.args.get("brief") != "1":
+        resp["results"] = results
+    if not want_capture:
+        return jsonify(resp)
+
+    recognized = time.perf_counter()
+    with hub_lock:
+        # Nếu POST khác đã đưa khung mới vào hub thì không thay kết quả của nó.
+        if hub["frame"] is img:
+            hub["results"] = results
+    _log_scan_frame(results, session_id)
+    resp.update(record_results(results, session_id=session_id))
+    response = jsonify(resp)
+    response.headers["Server-Timing"] = (
+        f"upload_decode;dur={(decoded - started) * 1000:.1f}, "
+        f"recognition;dur={(recognized - decoded) * 1000:.1f}, "
+        f"attendance;dur={(time.perf_counter() - recognized) * 1000:.1f}"
+    )
+    return response
 
 
 @cam_app.get("/api/esp32/status")
@@ -2043,8 +2108,9 @@ def quan_ly():
 @portal.get("/api/classes")
 @auth.require_teacher
 def api_list_classes():
-    return jsonify({"ok": True, "classes": db.list_classes(),
-                    "my_classes": _my_classes()})
+    names = _my_classes()
+    classes = [c for c in db.list_classes() if c["name"] in names]
+    return jsonify({"ok": True, "classes": classes, "my_classes": names})
 
 
 @portal.post("/api/classes")
@@ -2164,7 +2230,11 @@ def api_set_absence():
     day = (data.get("day") or "").strip()
     if not sid:
         return err("Thiếu học sinh")
-    st = db.get_student(int(sid))
+    try:
+        sid = int(str(sid))
+    except (ValueError, TypeError):
+        return err("Mã học sinh không hợp lệ")
+    st = db.get_student(sid)
     if not st or not auth.can_see_class(st.get("class_name") or ""):
         return auth.deny_json("Bạn chỉ được ghi chú lớp của mình", 403)
     me = auth.current_teacher()
@@ -2183,7 +2253,11 @@ def api_clear_absence():
     sid, day = data.get("student_id"), data.get("day")
     if not sid or not day:
         return err("Thiếu học sinh hoặc ngày")
-    st = db.get_student(int(sid))
+    try:
+        sid = int(str(sid))
+    except (ValueError, TypeError):
+        return err("Mã học sinh không hợp lệ")
+    st = db.get_student(sid)
     if not st or not auth.can_see_class(st.get("class_name") or ""):
         return auth.deny_json("Bạn chỉ được sửa lớp của mình", 403)
     db.clear_absence(int(sid), day)
@@ -2335,6 +2409,7 @@ def main():
     except KeyboardInterrupt:
         print("\nDang dung server...")
     finally:
+        camera.stop()
         portal_srv.server_close()
         cam_srv.shutdown()
         cam_srv.server_close()

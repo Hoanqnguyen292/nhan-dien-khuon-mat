@@ -18,7 +18,7 @@ import hashlib
 import hmac
 import secrets
 
-from flask import redirect, request, session, url_for
+from flask import g, redirect, request, session, url_for
 
 import database as db
 
@@ -71,6 +71,7 @@ def password_strength_ok(password: str) -> bool:
 #phiên đăng nhập
 def _wipe():
     session.clear()
+    g.pop("_auth_user", None)
 
 
 def login_user(user: dict):
@@ -79,6 +80,7 @@ def login_user(user: dict):
     if role not in ROLES:
         raise ValueError("Tài khoản không có vai trò hợp lệ")
     session.clear()
+    g.pop("_auth_user", None)
     session["role"] = role
     session["user_id"] = int(user["id"])
     session["username"] = user["username"]
@@ -95,7 +97,8 @@ def logout():
 
 
 def current_role() -> str:
-    return session.get("role") or ""
+    user = current_user()
+    return user["role"] if user else ""
 
 
 def is_admin() -> bool:
@@ -121,8 +124,10 @@ def current_user():
     username = session.get("username")
     if not uid or not username:
         return None
-    u = db.get_user(username)
-    if not u or int(u["id"]) != int(uid):
+    if "_auth_user" not in g:
+        g._auth_user = db.get_user(username)
+    u = g._auth_user
+    if not u or u["id"] != uid or u["role"] != session.get("role") or u["role"] not in ROLES:
         _wipe()  # tài khoản đã bị xoá hoặc phiên lạc -> đăng xuất luôn
         return None
     return u
@@ -195,6 +200,8 @@ def require_admin(fn):
     @functools.wraps(fn)
     def wrapper(*a, **kw):
         if not is_admin():
+            if wants_json():
+                return deny_json("Chức năng này chỉ dành cho quản trị viên", 403 if is_staff() else 401)
             return deny_page()
         return fn(*a, **kw)
 
@@ -206,6 +213,8 @@ def require_teacher(fn):
     @functools.wraps(fn)
     def wrapper(*a, **kw):
         if current_role() not in ("teacher", "admin"):
+            if wants_json():
+                return deny_json("Bạn không có quyền quản lý học sinh", 403 if is_staff() else 401)
             return deny_page()
         return fn(*a, **kw)
 

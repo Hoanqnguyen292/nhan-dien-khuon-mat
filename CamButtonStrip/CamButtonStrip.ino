@@ -77,7 +77,7 @@ void setup() {
                 WiFi.status() == WL_CONNECTED ? "OK" : "FAIL",
                 WiFi.localIP().toString().c_str());
 
-  camera_config_t c;
+  camera_config_t c = {};
   c.ledc_channel = LEDC_CHANNEL_0;
   c.ledc_timer = LEDC_TIMER_0;
   c.pin_d0 = Y2_GPIO_NUM;  c.pin_d1 = Y3_GPIO_NUM;

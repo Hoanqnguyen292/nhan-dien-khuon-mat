@@ -114,8 +114,11 @@ function doScan(){
     msg('');
     d.list.forEach(function(n){
       var r=document.createElement('div');
-      r.innerHTML='<span>'+n.ssid+' '+(n.secure?'🔒':'')+'</span><b>chọn</b>';
-      r.querySelector('b').onclick=function(){$('wifi_ssid').value=n.ssid;$('wifi_pass').focus()};
+      var label=document.createElement('span');
+      label.textContent=n.ssid+' '+(n.secure?'🔒':'');
+      var choose=document.createElement('b');choose.textContent='chọn';
+      choose.onclick=function(){$('wifi_ssid').value=n.ssid;$('wifi_pass').focus()};
+      r.appendChild(label);r.appendChild(choose);
       e.appendChild(r);
     });
   }).catch(function(){msg('Quét thất bại','err')});
@@ -137,6 +140,7 @@ function doSave(){
   p.set('ap_pass',$('ap_pass').value);
   msg('Đang lưu...');
   fetch('/api/cfg',{method:'POST',body:p}).then(function(r){return r.json()}).then(function(d){
+    if(!d.ok){msg(d.error||'Lưu thất bại','err');return}
     if(d.reboot){
       msg('✅ Đã lưu. Thiết bị đang khởi động lại... nếu đổi mạng WiFi, hãy kết nối vào mạng mới rồi mở lại trang này.','ok');
     }else{

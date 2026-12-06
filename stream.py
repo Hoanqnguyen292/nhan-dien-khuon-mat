@@ -82,6 +82,8 @@ class PhoneCamera:
         self._url = ""
         self._thread = None
         self._stop = threading.Event()
+        self._reader = threading.local()
+        self._lifecycle = threading.RLock()
         self._lock = threading.Lock()
         self._state = {
             "url": "",
@@ -96,21 +98,26 @@ class PhoneCamera:
     # public
     def set_url(self, url: str, restart: bool = False):
         url = (url or "").strip()
-        if url == self._url and not restart:
-            return
-        self._url = url
-        self._stop.set()
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=3)
-        self._stop.clear()
-        with self._lock:
-            self._state.update(url=url, connected=False, error="", fps=0.0, resolution="")
-        if url:
-            self._thread = threading.Thread(target=self._loop, daemon=True, name="phone-camera")
-            self._thread.start()
+        with self._lifecycle:
+            if url == self._url and not restart and not self._stop.is_set():
+                return
+            self._stop.set()
+            # Mỗi reader có event riêng: reader bị chặn mạng không thể sống lại.
+            self._stop = threading.Event()
+            self._url = url
+            with self._lock:
+                self._state.update(url=url, connected=False, error="", fps=0.0,
+                                   resolution="", last_frame_ts=0.0, frame_count=0)
+            self._thread = None
+            if url:
+                self._thread = threading.Thread(target=self._loop, args=(url, self._stop),
+                                                daemon=True, name="phone-camera")
+                self._thread.start()
 
     def stop(self):
-        self._stop.set()
+        with self._lifecycle:
+            self._stop.set()
+            self._mark(connected=False, fps=0.0)
 
     def status(self):
         with self._lock:
@@ -121,9 +128,14 @@ class PhoneCamera:
         return st
 
     # private
+    def _reader_stop(self):
+        return getattr(self._reader, "stop", self._stop)
+
     def _mark(self, **kw):
-        with self._lock:
-            self._state.update(kw)
+        with self._lifecycle, self._lock:
+            stop = getattr(self._reader, "stop", None)
+            if stop is None or (stop is self._stop and not stop.is_set()):
+                self._state.update(kw)
 
     def _push_jpeg(self, jpeg: bytes, min_interval: float = 1.0 / 15.0):
         """Giải JPEG -> frame cho hub, nhưng BỎ khung dồn để giảm lag.
@@ -144,18 +156,22 @@ class PhoneCamera:
         if frame is None:
             return
         h, w = frame.shape[:2]
-        with self._lock:
-            self._state["last_frame_ts"] = time.time()
-            self._state["frame_count"] += 1
-            self._state["resolution"] = f"{w}x{h}"
-            self._state["connected"] = True
-            self._state["error"] = ""
-        if self.on_frame:
-            self.on_frame(frame)
+        with self._lifecycle:
+            stop = self._reader_stop()
+            if stop is not self._stop or stop.is_set():
+                return
+            with self._lock:
+                self._state["last_frame_ts"] = time.time()
+                self._state["frame_count"] += 1
+                self._state["resolution"] = f"{w}x{h}"
+                self._state["connected"] = True
+                self._state["error"] = ""
+            if self.on_frame:
+                self.on_frame(frame)
 
-    def _loop(self):
-        url = self._url
-        while not self._stop.is_set() and url == self._url:
+    def _loop(self, url, stop):
+        self._reader.stop = stop
+        while not stop.is_set():
             try:
                 if url.isdigit() or url.startswith("rtsp://"):
                     self._run_capture(url)
@@ -164,8 +180,7 @@ class PhoneCamera:
                 self._mark(connected=False, error="Luồng kết nối đã ngắt")
             except Exception as exc:  # noqa: BLE001 - muốn hiển thị lỗi cho người dùng
                 self._mark(connected=False, error=str(exc))
-            if not self._stop.is_set():
-                time.sleep(2)
+            stop.wait(2)
 
     def _connect(self, url: str):
         """Mở luồng HTTP, tự sửa 3 lỗi cấu hình hay gặp nhất.
@@ -191,6 +206,8 @@ class PhoneCamera:
         first_error = None
         reachable = None  # scheme đã nói chuyện được -> dùng để dò path
         for candidate in order:
+            if self._reader_stop().is_set():
+                raise RuntimeError("Camera đã dừng")
             try:
                 resp = requests.get(
                     candidate, stream=True,
@@ -224,6 +241,8 @@ class PhoneCamera:
         if reachable:
             base = urlsplit(reachable)
             for path in FALLBACK_PATHS:
+                if self._reader_stop().is_set():
+                    raise RuntimeError("Camera đã dừng")
                 candidate = urlunsplit((base.scheme, base.netloc, path, "", ""))
                 try:
                     resp = requests.get(
@@ -291,7 +310,7 @@ class PhoneCamera:
         buf = b""
         recent = []
         for chunk in resp.iter_content(chunk_size=16384):
-            if self._stop.is_set():
+            if self._reader_stop().is_set():
                 break
             if not chunk:
                 continue
@@ -328,7 +347,7 @@ class PhoneCamera:
             raise RuntimeError(f"Không mở được camera: {source}")
         self._mark(connected=True, error="")
         fails = 0
-        while not self._stop.is_set():
+        while not self._reader_stop().is_set():
             ok, frame = cap.read()
             if not ok:
                 fails += 1
@@ -342,8 +361,6 @@ class PhoneCamera:
             ok_jpeg, buf = cv2.imencode(".jpg", frame)
             if ok_jpeg:
                 self._push_jpeg(buf.tobytes())
-                with self._lock:
-                    self._state["fps"] = 30.0
-                    self._state["resolution"] = f"{w}x{h}"
+                self._mark(fps=30.0, resolution=f"{w}x{h}")
             time.sleep(0.01)
         cap.release()

@@ -46,8 +46,7 @@
 #include "driver/gpio.h"       // gpio_get_level: do truc tiep VSYNC/HREF/PCLK tai /camdiag
 #include "app_config.h"         // cau hinh persistent (NVS): WiFi, IP tinh, server, huong cam
 #include <WiFiUdp.h>            // phat hien server qua UDP broadcast (khong can IP server)
-#include <freertos/FreeRTOS.h>  // mutex chia se khung hinh cho MJPEG :81
-#include <freertos/semphr.h>
+#include <freertos/FreeRTOS.h>
 // Select camera model in board_config.h
 
 #include "board_config.h"
@@ -85,7 +84,7 @@ static DNSServer dnsServer;
 
 #define BUTTON_ENABLE     1       // 1 = che do nut nhan (cam OFF khi nghi, nhan nut = truyen anh 15s)
                                   // 0 = quay lai che do cu (PULL/PUSH lien tuc, cam luon bat)
-#define FW_VERSION "2026-10-29-scan2"  // in ra Serial luc boot de biet board dang chay ban nao
+#define FW_VERSION "2026-12-05-scan3"  // in ra Serial luc boot de biet board dang chay ban nao
 // --- Tu tim IP server qua UDP broadcast (xem them o phan DISC duoi day) ---
 //  1 = MOI (khuyen dung): server phat "FACESYNC|SERVER|http://ip:5001" ra mang,
 //      ESP32 tu doi URL khi server doi IP. Khong anh huong gi den camera.
@@ -108,8 +107,9 @@ static DNSServer dnsServer;
 #define BUTTON_DEBOUNCE_MS 30    // chong rung: chi tin nhan khi muc on dinh >= 30ms
 #define BUTTON_COOLDOWN_MS 800   // bo qua nhan moi trong 800ms sau lan truoc (tran nhan lung)
 #define BUTTON_SCAN_SECONDS 15   // nhan nut -> truyen anh lien tuc 15 giay de nhan dien (ghi nhan 1 lan)
-#define BUTTON_POST_GAP_MS 300   // nghi giua 2 khung POST lien tiep (~2-3 khung/giay)
-#define BUTTON_MAX_FAILS 3       // POST loi LIEN TIEP qua muc nay -> dung quet
+#define BUTTON_POST_INTERVAL_MS 300  // nhip bat dau moi khung, tinh ca thoi gian chup va POST
+#define BUTTON_RESPONSE_TIMEOUT_MS 3000
+#define BUTTON_CAMERA_MAX_FAILS 3   // nhieu khung hong lien tiep -> dung quet
 #define BUTTON_SCAN_FLASH 0      // 1 = giu flash sang suot luc quet; 0 = tat flash (an toan nguon yeu)
 #define HEARTBEAT_INTERVAL_MS 3000 // Gui heartbeat nhe (khong truyen anh) moi 3 giay khi cho
 
@@ -475,21 +475,8 @@ volatile uint32_t g_push_err = 0;   // so khung loi
 const char *g_push_url = PUSH_URL;   // se tro sang cfg.push_url sau cfg_load() trong setup()
 volatile bool g_server_online = false; // true = server Python dang phan hoi heartbeat (online)
 volatile bool g_is_scanning = false;   // true = dang trong dot truyen anh 15 giay
+volatile bool g_scan_needs_frame = false;  // stream nhuong frame buffer cho nut nhan
 volatile uint32_t g_last_heartbeat_ms = 0;   // khong static: ham discovery doc duoc
-
-// ---------------------------------------------------------------------------
-//  CHIA SE KHUNG HINH CHO MJPEG :81 TRONG LUC QUET
-// ---------------------------------------------------------------------------
-//  Khi bam nut, CHI vong lap doButtonCapture() goi esp_camera_fb_get() (fb_count
-//  = 1). Neu stream :81 cung goi fb_get() thi hai ben tranh nhau tung khung ->
-//  dot quet co the bi NULL frame (nhan dien that bai).
-//  Vi vay trong luc quet, stream :81 KHONG tu chup ma doc ban copy moi nhat
-//  tu g_share_buf. Khi KHONG quet (xem web binh thuong) stream van tu chup.
-uint8_t *g_share_buf = NULL;          // buffer JPEG moi nhat (PSRAM)
-size_t   g_share_cap = 0;
-volatile size_t   g_share_len = 0;
-volatile uint32_t g_share_seq = 0;    // tang 1 moi khung moi
-SemaphoreHandle_t g_share_mux = NULL;
 
 // ---------------------------------------------------------------------------
 //  KET QUA NHAN DIEN MOI NHAT -> cho MAN LCD (ESP32-C3 + PCF8574 I2C) doc
@@ -691,45 +678,6 @@ static bool push_ensure_buf() {
   return true;
 }
 
-// --- Chia se khung hinh cho stream :81 (chi dung trong dot quet) -------------
-// Cap buffer 1 lan. Uu tien PSRAM vi VGA q12 ~30KB/frame.
-static bool shareEnsureBuf() {
-  if (!g_share_buf) {
-    g_share_buf = (uint8_t *)heap_caps_malloc(PUSH_JPEG_MAX,
-                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!g_share_buf) g_share_buf = (uint8_t *)malloc(PUSH_JPEG_MAX);
-    if (g_share_buf) g_share_cap = PUSH_JPEG_MAX;
-  }
-  if (!g_share_mux) {
-    g_share_mux = xSemaphoreCreateMutex();
-  }
-  if (!g_share_buf || !g_share_mux) {
-    Serial.println("[SHARE] khong cap duoc buffer/mutex -> stream :81 se tu chup");
-    return false;
-  }
-  return true;
-}
-
-static void shareReset() {
-  if (!shareEnsureBuf()) return;
-  if (xSemaphoreTake(g_share_mux, pdMS_TO_TICKS(100)) == pdTRUE) {
-    g_share_len = 0;
-    xSemaphoreGive(g_share_mux);
-  }
-}
-
-// Copy khung vua chup vao buffer chia se. Bo qua neu task stream dang doc
-// (giu mutex qua lau) -> khong lam cham dot quet.
-static void sharePublish(const uint8_t *buf, size_t len) {
-  if (!shareEnsureBuf()) return;
-  if (len > g_share_cap) len = g_share_cap;
-  if (xSemaphoreTake(g_share_mux, pdMS_TO_TICKS(200)) != pdTRUE) return;
-  memcpy(g_share_buf, buf, len);
-  g_share_len = len;
-  g_share_seq++;
-  xSemaphoreGive(g_share_mux);
-}
-
 static Client *push_client() {
   if (push_https) {
     if (!push_wcs) {
@@ -750,7 +698,9 @@ static Client *push_client() {
 static bool push_connect(Client *c) {
   if (!push_https) {
     WiFiClient *w = (WiFiClient *)c;
-    return w->connect(push_host.c_str(), push_port, 2000);
+    if (!w->connect(push_host.c_str(), push_port, 2000)) return false;
+    w->setNoDelay(true);
+    return true;
   }
   return c->connect(push_host.c_str(), push_port);
 }
@@ -797,20 +747,24 @@ static const char PUSH_FORM_HEAD[] =
   "Content-Type: image/jpeg\r\n\r\n";
 static const char PUSH_FORM_TAIL[] = "\r\n--" PUSH_BOUNDARY "--\r\n";
 
-// POST 1 anh dinh dang multipart/form-data (Connection: close)
-static bool push_post_frame(Client *c, const uint8_t *jpg, size_t len, const char *custom_path = NULL) {
-  size_t body_len = (sizeof(PUSH_FORM_HEAD) - 1) + len + (sizeof(PUSH_FORM_TAIL) - 1);
-  const char *p_path = custom_path ? custom_path : push_path.c_str();
-  char head[256];
+// Nut nhan gui JPEG tho. PUSH lien tuc giu multipart de tuong thich voi server cu.
+static bool push_post_frame(Client *c, const uint8_t *jpg, size_t len, const char *capture_path = NULL) {
+  const bool raw = capture_path != NULL;
+  size_t body_len = len;
+  if (!raw) body_len += sizeof(PUSH_FORM_HEAD) - 1 + sizeof(PUSH_FORM_TAIL) - 1;
+  char head[384];
   int n = snprintf(head, sizeof(head),
                    "POST %s HTTP/1.1\r\n"
-                   "Host: %s\r\n"
-                   "Content-Type: multipart/form-data; boundary=" PUSH_BOUNDARY "\r\n"
+                   "Host: %s:%u\r\n"
+                   "Content-Type: %s\r\n"
                    "Content-Length: %u\r\n"
                    "Connection: close\r\n\r\n",
-                   p_path, push_host.c_str(), (unsigned)body_len);
-  if (n <= 0) return false;
+                   raw ? capture_path : push_path.c_str(), push_host.c_str(), (unsigned)push_port,
+                   raw ? "image/jpeg" : "multipart/form-data; boundary=" PUSH_BOUNDARY,
+                   (unsigned)body_len);
+  if (n <= 0 || (size_t)n >= sizeof(head)) return false;
   if (c->write((const uint8_t *)head, n) != (size_t)n) return false;
+  if (raw) return c->write(jpg, len) == len;
   if (c->write((const uint8_t *)PUSH_FORM_HEAD, sizeof(PUSH_FORM_HEAD) - 1) != sizeof(PUSH_FORM_HEAD) - 1) return false;
   if (c->write(jpg, len) != len) return false;
   if (c->write((const uint8_t *)PUSH_FORM_TAIL, sizeof(PUSH_FORM_TAIL) - 1) != sizeof(PUSH_FORM_TAIL) - 1) return false;
@@ -870,49 +824,42 @@ static int push_content_length(const char *headers) {
 // Body luu sau header trong cung buf -> co the strstr khoa JSON truc tiep.
 static int push_read_response_body(Client *c, char *buf, size_t buf_sz, int timeout_ms) {
   if (!buf || buf_sz < 8) return 0;
-  size_t i = 0;         // so byte da luu vao buf (header + body)
-  size_t body_got = 0;  // so byte body da nhan duoc
-  size_t body_need = 0; // Content-Length (0 = khong co / khong biet)
+  size_t used = 0;
+  size_t body_got = 0;
+  int body_need = -1;   // khong co Content-Length -> doc den khi dong ket noi
   bool hdr_done = false;
   int code = 0;
   uint32_t t0 = millis();
-  uint32_t last_data = millis();
 
-  buf[0] = 0;
   while (millis() - t0 < (uint32_t)timeout_ms) {
-    bool got = false;
-    while (c->available() > 0) {
-      int ch = c->read();
-      if (ch < 0) break;
-      got = true;
-      last_data = millis();
-      if (i < buf_sz - 1) buf[i++] = (char)ch;
-      if (!hdr_done) {
-        if (i >= 4 && buf[i - 4] == '\r' && buf[i - 3] == '\n' && buf[i - 2] == '\r' && buf[i - 1] == '\n') {
-          hdr_done = true;
-          buf[i] = 0;
-          char *sp = strchr(buf, ' ');
-          code = sp ? atoi(sp + 1) : 0;
-          int cl = push_content_length(buf);
-          body_need = (cl > 0) ? (size_t)cl : 0;
-        }
-      } else {
-        body_got++;
-        if (body_need && body_got >= body_need) break;
+    int ch = c->available() > 0 ? c->read() : -1;
+    if (ch < 0) {
+      if (!c->connected() && c->available() <= 0) {
+        // Neu server co Content-Length ma dong som, JSON chua nhan du.
+        buf[used] = 0;
+        return hdr_done && body_need < 0 ? code : 0;
       }
+      delay(1);
+      continue;
     }
+    if (used < buf_sz - 1) buf[used++] = (char)ch;
+    else if (!hdr_done) return 0;
+
     if (hdr_done) {
-      if (body_need && body_got >= body_need) break;
-      // khong co Content-Length -> doi server dong ket noi (Connection: close)
-      if (!body_need && !c->connected() && c->available() <= 0) break;
+      body_got++;
+    } else if (used >= 4 && memcmp(buf + used - 4, "\r\n\r\n", 4) == 0) {
+      hdr_done = true;
+      buf[used] = 0;
+      sscanf(buf, "HTTP/%*s %d", &code);
+      body_need = push_content_length(buf);
     }
-    if (i > 0 && !got && (millis() - last_data) > 1500) break;  // im long qua lau
-    if (i > 0 && !c->connected() && c->available() <= 0) break; // mat cong sau khi nhan duoc gi do
-    delay(1);
+    if (hdr_done && body_need >= 0 && body_got >= (size_t)body_need) {
+      buf[used] = 0;
+      return code;
+    }
   }
-  if (i >= buf_sz) i = buf_sz - 1;
-  buf[i] = 0;
-  return code;
+  buf[used] = 0;
+  return 0;
 }
 
 // Doc JSON phan hoi server (khoa ASCII o TOP LEVEL -> strstr la du):
@@ -1577,7 +1524,8 @@ have_hb_line:
 // Ket thuc 15s: den LED bao ket qua tong hop (1 dai = thanh cong, 2 vua = da diem danh,
 // 3 ngan = khong khop, 4 = loi camera, 5 = loi mang).
 static void doButtonCapture() {
-  static char resp[2816];   // header ~256B + body cap ~2.5KB (static -> khong ton stack)
+  static char resp[2816];   // giu du cho phan hoi day du tu server cu
+  const uint32_t pressed_at = millis();
 
   Serial.printf("[BTN] Nhan nut -> bat dau truyen anh LIEN TUC %d giay toi server de nhan dien\n",
                 BUTTON_SCAN_SECONDS);
@@ -1605,9 +1553,9 @@ static void doButtonCapture() {
     return;
   }
 
+  g_scan_needs_frame = true;
   g_is_scanning = true;
   resPublish(1, 0, 0, NULL, NULL, 0, NULL, -1, -1);     // LCD: dang quet
-  shareReset();                                        // khong gui lai khung cu
   discNotifyScan(true);                                // CYD: mo stream :81 NGAY
 
   // Tao ma phien session_id duy nhat cho dot 15 giay nay
@@ -1623,6 +1571,7 @@ static void doButtonCapture() {
     scan_path += "&capture=1&session_id=";
   }
   scan_path += session_id;
+  scan_path += "&brief=1";
 
   Client *c = push_client();
 
@@ -1656,7 +1605,9 @@ static void doButtonCapture() {
   // NONG MAY: doc 3 khung dau tien de KHOI DONG consumer ngay (khong cho
   // FB-OVF). Neu khong co khung nao -> THU CAP NGUON LAI SENSOR (thuong tai
   // luc boot OV5640 bi treo) -> neu van khong thi dung bang 4 nhap.
-  if (camWarmup() == 0 && camWarmupRecover() == 0) {
+  const bool camera_ready = camWarmup() > 0 || camWarmupRecover() > 0;
+  g_scan_needs_frame = false;
+  if (!camera_ready) {
     Serial.println("[BTN] camera KHONG xuat frame -> bo qua dot 15s, 4 nhap");
     camPowerReport();   // in nguyen nhan reset truoc do (co the la SAP NGUON)
     btnLed(false);
@@ -1670,10 +1621,9 @@ static void doButtonCapture() {
 
   uint32_t t_end = millis() + (uint32_t)BUTTON_SCAN_SECONDS * 1000UL;
   uint32_t nextNotify = millis() + 1200;   // lap lai thong bao quet cho CYD
-  int frames = 0, fails = 0, last_fail = 0;  // last_fail: 4 = loi LAY KHUNG, 5 = loi GUI
+  int frames = 0, uploaded = 0, camera_fails = 0;
   int best_outcome = 0;   // 0 = chua khop, 1 = diem danh OK, 2 = da diem danh
-  char final_name[64];
-  final_name[0] = '\0';
+  char final_name[64] = "";
 
   // Truyen hinh anh LIEN TUC trong suot 15 giay (KHONG break som khi khop)
   while ((int32_t)(t_end - millis()) > 0) {
@@ -1683,116 +1633,82 @@ static void doButtonCapture() {
       discNotifyScan(true);
     }
 
-    // Thu lai vai lan neu camera dang bi task stream :81 giu (fb_count=1):
-    // tranh tinh nham la "loi camera" roi dung ca dot quet giua chung.
-    camera_fb_t *fb = NULL;
     uint32_t t_get = millis();
-    for (int tryN = 0; tryN < 6 && !fb; ++tryN) {
-      fb = esp_camera_fb_get();
-      if (!fb) delay(15);
-    }
-    uint32_t dt_get = millis() - t_get;
-    if (!fb) {
-      Serial.printf("[BTN] loi CAMERA: khong lay duoc khung (fb NULL, doi %lu ms, heap %u)\n",
-                    (unsigned long)dt_get, (unsigned)ESP.getFreeHeap());
-      fails++;
-      last_fail = 4;
-    } else if (fb->len > PUSH_JPEG_MAX) {
-      Serial.printf("[BTN] loi CAMERA: khung qua lon (%u bytes)\n", (unsigned)fb->len);
+    g_scan_needs_frame = true;
+    camera_fb_t *fb = esp_camera_fb_get();
+    size_t len = fb ? fb->len : 0;
+    if (fb) {
+      if (len && len <= PUSH_JPEG_MAX) memcpy(push_buf, fb->buf, len);
       esp_camera_fb_return(fb);
-      fails++;
-      last_fail = 4;
+    }
+    g_scan_needs_frame = false;
+    if (!len || len > PUSH_JPEG_MAX) {
+      Serial.printf("[BTN] loi CAMERA: khung khong dung (%u B, doi %lu ms, heap %u)\n",
+                    (unsigned)len, (unsigned long)(millis() - t_get), (unsigned)ESP.getFreeHeap());
+      if (++camera_fails >= BUTTON_CAMERA_MAX_FAILS) break;
     } else {
-      size_t len = fb->len;
-      memcpy(push_buf, fb->buf, fb->len);
-      esp_camera_fb_return(fb);   // tra fb ngay
+      camera_fails = 0;
       frames++;
 
-      // Chia se khung nay cho MJPEG :81 (CYD dang xem). Stream chi doc ban
-      // copy -> khong goi fb_get, khong tranh frame voi dot quet.
-      sharePublish(push_buf, len);
-
-      if (!push_connect(c)) {
-        Serial.printf("[BTN] loi mang: khong ket noi duoc %s:%u\n",
-                      push_host.c_str(), push_port);
-        c->stop();
-        fails++;
-        last_fail = 5;
+      uint32_t connecting_at = millis();
+      bool connected = WiFi.status() == WL_CONNECTED && push_connect(c);
+      uint32_t writing_at = millis();
+      bool sent = connected && push_post_frame(c, push_buf, len, scan_path.c_str());
+      uint32_t reading_at = millis();
+      int code = sent ? push_read_response_body(c, resp, sizeof(resp), BUTTON_RESPONSE_TIMEOUT_MS) : 0;
+      uint32_t replied_at = millis();
+      c->stop();
+      bool ack = code >= 200 && code < 300;
+      if (!ack || uploaded == 0 || replied_at - t_get >= 750) {
+        Serial.printf("[BTN] Khung %d: %u B, chup=%lu ms, ket_noi=%lu ms, gui=%lu ms, "
+                      "phan_hoi=%lu ms, connected=%d, sent=%d, HTTP=%d, tu_nhan=%lu ms\n",
+                      frames, (unsigned)len, (unsigned long)(connecting_at - t_get),
+                      (unsigned long)(writing_at - connecting_at), (unsigned long)(reading_at - writing_at),
+                      (unsigned long)(replied_at - reading_at), connected, sent, code,
+                      (unsigned long)(replied_at - pressed_at));
+      }
+      if (!ack) {
+        g_push_err = g_push_err + 1;
+        g_push_state = 0;
       } else {
-        bool sent = push_post_frame(c, push_buf, len, scan_path.c_str());
-        int code = push_read_response_body(c, resp, sizeof(resp), 3000);
-        c->stop();
+        uploaded++;
+        g_push_ok = g_push_ok + 1;
+        g_push_state = 1;
 
-        if (!sent || code < 200 || code >= 300) {
-          Serial.printf("[BTN] loi server: POST that bai (HTTP %d)\n", code);
-          fails++;
-          last_fail = 5;
-        } else {
-          fails = 0;   // POST thanh cong
-          g_push_ok = g_push_ok + 1;
-          g_push_state = 1;
-
-#if BUTTON_SCAN_FLASH
-          btnLed(false);
-          delay(80);
-          btnLed(true);
-#else
-          btnLed(true);
-          delay(100);
-          btnLed(false);
-#endif
-
-          int already = 0, faces = -1, ids = -1;
-          char name[64];
-          name[0] = '\0';
-          int matched = btn_parse_result(resp, &already, &faces, &ids,
-                                         name, sizeof(name));
-
-          // Cac truong them (man LCD can): lop, buoi. Doc ngay tu JSON phan hoi.
+        int already = 0, faces = -1, ids = -1;
+        char name[sizeof(final_name)];
+        int matched = btn_parse_result(resp, &already, &faces, &ids, name, sizeof(name));
+        if (matched && best_outcome == 0) {
+          // Cac POST sau cung phien tra already=true; giu ket qua dau cho LCD/LED.
+          best_outcome = already ? 2 : 1;
+          memcpy(final_name, name, strlen(name) + 1);
           char cls[sizeof(g_res_class)] = "";
           char sname[sizeof(g_res_sessname)] = "";
           jsonStrField(resp, "class_name", cls, sizeof(cls));
           jsonStrField(resp, "session_name", sname, sizeof(sname));
           int ses = jsonIntField(resp, "session", 0);
-
-          if (matched && !already) {
-            if (best_outcome != 1) {
-              best_outcome = 1;
-              strncpy(final_name, name, sizeof(final_name) - 1);
-              final_name[sizeof(final_name) - 1] = '\0';
-              Serial.printf("[BTN] Khung %d: KHOP -> %s (Diem danh 1 lan cho dot 15s, tiep tuc truyen du 15s)\n",
-                            frames, final_name);
-            }
-            // Cong bo NGAY (khong doi het 15s) -> man LCD hien ten trong ~0.5s.
-            resPublish(2, 1, 0, final_name, cls, ses, sname, faces, ids);
-          } else if (matched && already) {
-            if (best_outcome == 0) {
-              best_outcome = 2;
-              strncpy(final_name, name, sizeof(final_name) - 1);
-              final_name[sizeof(final_name) - 1] = '\0';
-              Serial.printf("[BTN] Khung %d: KHOP -> %s (Da diem danh truoc do, tiep tuc truyen du 15s)\n",
-                            frames, final_name);
-            }
-            resPublish(3, 1, 1, final_name, cls, ses, sname, faces, ids);
-          } else if (ids == 0) {
-            Serial.printf("[BTN] Khung %d: server CHUA CO MAU MAT NAO\n", frames);
-          } else if (faces <= 0) {
-            Serial.printf("[BTN] Khung %d: da gui OK nhung khong thay mat\n", frames);
-          } else {
-            Serial.printf("[BTN] Khung %d: thay %d mat nhung khong khop\n", frames, faces);
-          }
+          resPublish(already ? 3 : 2, matched, already, final_name, cls, ses, sname, faces, ids);
+          Serial.printf("[BTN] Khung %d: KHOP -> %s%s\n", frames, final_name,
+                        already ? " (da diem danh)" : "");
+        } else if (!matched && best_outcome == 0) {
+          Serial.printf("[BTN] Khung %d: da gui OK, chua khop (mat=%d, mau=%d)\n", frames, faces, ids);
         }
+
+#if BUTTON_SCAN_FLASH
+        btnLed(false);
+        delay(80);
+        btnLed(true);
+#else
+        btnLed(true);
+        delay(100);
+        btnLed(false);
+#endif
       }
     }
 
-    // Loi MANG (khong ket noi duoc server) KHONG dung dot quet: man hinh CYD
-    // van can xem hinh de can khung ngay ca khi server chua bat. Chi dung khi
-    // loi CAMERA (khong lay duoc khung) lien tiep qua nguong.
-    if (last_fail == 4 && fails >= BUTTON_MAX_FAILS) {
-      Serial.println("[BTN] Loi CAMERA lien tiep qua nguong -> dung dot quet");
-      break;
-    }
-    delay(BUTTON_POST_GAP_MS);   // nhip quet ~2-3 khung/giay
+    // Bu nhip con lai; neu POST cham thi chup tiep ngay thay vi doi them 300 ms.
+    uint32_t elapsed = millis() - t_get;
+    if (elapsed < BUTTON_POST_INTERVAL_MS) delay(BUTTON_POST_INTERVAL_MS - elapsed);
   }
 
   btnLed(false);   // tat flash
@@ -1805,9 +1721,11 @@ static void doButtonCapture() {
   heartbeatPoll();
 
   int outcome = best_outcome;
-  if (outcome == 0 && fails >= BUTTON_MAX_FAILS) {
-    outcome = (last_fail == 4) ? 4 : 5;
+  if (outcome == 0) {
+    if (frames == 0 || camera_fails >= BUTTON_CAMERA_MAX_FAILS) outcome = 4;
+    else if (uploaded == 0) outcome = 5;
   }
+  Serial.printf("[BTN] Ket thuc quet: da gui %d/%d khung\n", uploaded, frames);
 
   if (outcome == 1) {
     Serial.printf("[BTN] Ket thuc 15s (%d khung): Diem danh THANH CONG -> %s\n",

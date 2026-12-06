@@ -19,6 +19,7 @@ import json
 import shutil
 import sqlite3
 import threading
+from contextlib import contextmanager
 from datetime import datetime, time as dtime, timedelta
 from pathlib import Path
 
@@ -48,11 +49,17 @@ DEFAULT_SCHEDULE = {
 }
 
 
+@contextmanager
 def _conn():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        with conn:
+            yield conn
+    finally:
+        # sqlite3.Connection.__exit__ commit/rollback nhưng KHÔNG đóng handle.
+        conn.close()
 
 
 def today_str() -> str:
@@ -149,7 +156,12 @@ def init_db():
         )
         conn.commit()
 
-        # Indexes để tăng tốc truy vấn thường dùng
+        _migrate_students(conn)
+        _migrate_classes(conn)
+        _migrate_users(conn)
+        _migrate_attendance(conn)
+
+        # Tạo indexes SAU migrations: dựng lại bảng sẽ xoá indexes cũ.
         conn.execute("CREATE INDEX IF NOT EXISTS idx_attendance_day ON attendance(day)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_students_class ON students(class_name)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_absences_day ON absences(day)")
@@ -157,10 +169,6 @@ def init_db():
         conn.execute("CREATE INDEX IF NOT EXISTS idx_teacher_classes_teacher ON teacher_classes(teacher_id)")
         conn.commit()
 
-        _migrate_students(conn)
-        _migrate_classes(conn)
-        _migrate_users(conn)
-        _migrate_attendance(conn)
         _seed_classes(conn)
         _backfill_attendance(conn)
         _cleanup_orphans(conn)
@@ -322,7 +330,7 @@ def normalize_class(name: str) -> str:
 def _parse_time(value, fallback):
     try:
         hh, mm = str(value or "").strip().split(":")
-        return dtime(int(hh) % 24, int(mm) % 60)
+        return dtime(int(hh), int(mm))
     except (ValueError, AttributeError, TypeError):
         return fallback
 
@@ -354,30 +362,35 @@ def get_schedule(class_name: str) -> dict:
 
 def set_schedule(class_name: str, data: dict) -> dict:
     """Lưu lịch học của lớp. Ném ValueError nếu sai dữ liệu."""
+    if not isinstance(data, dict):
+        raise ValueError("Lịch học phải là một đối tượng JSON")
     key = normalize_class(class_name)
     if not key:
         raise ValueError("Thiếu tên lớp")
     schedule = get_schedule(key)
     if "sessions" in data and data["sessions"] not in (None, ""):
         try:
-            sessions = int(data["sessions"])
+            sessions = int(str(data["sessions"]))
         except (TypeError, ValueError):
             raise ValueError("Số buổi phải là 1 hoặc 2")
         if sessions not in (1, 2):
             raise ValueError("Số buổi phải là 1 hoặc 2")
         schedule["sessions"] = sessions
     for field in ("sang_start", "sang_end", "chieu_start", "chieu_end"):
-        if data.get(field):
-            v = str(data[field]).strip()
-            if len(v) < 4 or ":" not in v:
-                raise ValueError(f"Giờ {field} sai định dạng (HH:MM, vd 07:00)")
-            schedule[field] = v
+        v = str(data.get(field, schedule[field])).strip()
+        parsed = _parse_time(v, None)
+        if len(v) != 5 or v[2] != ":" or not (v[:2] + v[3:]).isascii() or \
+                not (v[:2] + v[3:]).isdigit() or parsed is None:
+            raise ValueError(f"Giờ {field} sai định dạng (HH:MM, vd 07:00)")
+        schedule[field] = parsed.strftime("%H:%M")
     if _parse_time(schedule["sang_start"], dtime(5, 0)) >= \
        _parse_time(schedule["sang_end"], dtime(11, 59)):
         raise ValueError("Giờ buổi sáng phải trước giờ kết thúc buổi sáng")
     if _parse_time(schedule["chieu_start"], dtime(12, 0)) >= \
        _parse_time(schedule["chieu_end"], dtime(23, 59)):
         raise ValueError("Giờ buổi chiều phải trước giờ kết thúc buổi chiều")
+    if schedule["sessions"] == 2 and schedule["sang_end"] >= schedule["chieu_start"]:
+        raise ValueError("Hai buổi học không được chồng lấn giờ")
     with _lock, _conn() as conn:
         cur = conn.execute(
             "UPDATE classes SET schedule = ? WHERE name = ?",
@@ -584,7 +597,7 @@ def list_classes():
     with _lock, _conn() as conn:
         rows = conn.execute(
             """SELECT c.id, c.name, c.schedule,
-                      COUNT(s.id) AS total,
+                      COUNT(DISTINCT s.id) AS total,
                       COUNT(DISTINCT a.student_id) AS present
                   FROM classes c
                   LEFT JOIN students s ON s.class_name = c.name
@@ -825,7 +838,11 @@ def recent_attendance_days(days: int = 7):
 def set_absence(student_id: int, day: str, reason: str = "", created_by: str = ""):
     """Ghi hoặc sửa ghi chú 'học sinh không điểm danh ngày này'."""
     day = (day or "").strip()
-    if len(day) != 10:
+    try:
+        valid_day = datetime.strptime(day, "%Y-%m-%d").strftime("%Y-%m-%d")
+    except (ValueError, TypeError):
+        valid_day = None
+    if len(day) != 10 or valid_day != day:
         raise ValueError("Ngày không hợp lệ (định dạng YYYY-MM-DD)")
     reason = (reason or "").strip()
     if not reason:

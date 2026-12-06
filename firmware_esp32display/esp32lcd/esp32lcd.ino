@@ -92,6 +92,8 @@ static uint32_t lastSeq = 0;
 static bool haveSeq = false;
 
 static char drawn[LCD_ROWS][LCD_COLS + 1];
+static void httpClose();
+static void setKind(ShowKind k, uint32_t durMs);
 
 // ============================ HELPER: CHUOI ============================
 static void lcdClearCache() { memset(drawn, 0, sizeof(drawn)); }
@@ -324,6 +326,7 @@ static bool wifiConnect(uint32_t timeout_ms) {
   const char *pass = wifiPass[0] ? wifiPass : WIFI_PASS_DEFAULT;
   Serial.printf("[WiFi] Dang ket noi '%s' ... ", ssid);
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
   WiFi.begin(ssid, pass);
   uint32_t t0 = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < timeout_ms) {
@@ -393,6 +396,8 @@ static bool discoverCam(uint32_t wait_ms) {
         strncpy(camIp, ip, sizeof(camIp) - 1);
         camIp[sizeof(camIp) - 1] = '\0';
         prefs.putString("camip", camIp);
+        httpClose();
+        haveSeq = false;
         Serial.printf("[DISC] Tim thay ESP32-CAM: %s (luu NVS)\n", camIp);
       }
       return true;
@@ -423,6 +428,7 @@ static void listenPassive() {
     strncpy(camIp, ip, sizeof(camIp) - 1);
     camIp[sizeof(camIp) - 1] = '\0';
     prefs.putString("camip", camIp);
+    httpClose();
     Serial.printf("[DISC] Cam bao danh -> IP cam: %s\n", camIp);
     haveSeq = false;
   }
@@ -587,6 +593,9 @@ void loop() {
   serialPoll();
   listenPassive();
   if (WiFi.status() != WL_CONNECTED) camOnline = false;
+  if (!udpReady && WiFi.status() == WL_CONNECTED) {
+    udpReady = (udp.begin(DISC_PORT) == 1);
+  }
 
   uint32_t now = millis();
 
@@ -622,7 +631,7 @@ void loop() {
   }
 
   // 3) Het thoi gian hien thi -> quay ve man idle
-  if (showKind != K_IDLE && showKind != K_OFFLINE && showKind != K_SCAN && showUntil && now > showUntil) {
+  if (showKind != K_IDLE && showKind != K_OFFLINE && showUntil && (int32_t)(now - showUntil) >= 0) {
     setKind(K_IDLE, 0);
   }
 

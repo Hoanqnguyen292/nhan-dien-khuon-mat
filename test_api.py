@@ -337,6 +337,26 @@ def main():
           len([x for x in att1["detail"] if x["day"] == day0]) == 1,
           json.dumps([x for x in att1["detail"] if x["day"] == day0]))
 
+    scan = {"capture": "1", "brief": "1", "session_id": f"api_{time.time_ns()}"}
+    r = requests.post(f"{CAM}/api/esp32/frame", params=scan, data=A[0],
+                      headers={"Content-Type": "image/jpeg"})
+    d = r.json()
+    check("Brief: JPEG thô trả kết quả điểm danh gọn cho ESP32",
+          r.ok and d.get("matched") == 1 and d.get("full_name") == "Nguyễn Văn An"
+          and d.get("count", 0) >= 1 and "results" not in d, r.text)
+    r = requests.post(f"{CAM}/api/esp32/frame", params=scan,
+                      files={"file": ("blank.jpg", blank, "image/jpeg")})
+    d = r.json()
+    check("Cùng phiên: giữ kết quả đã chốt nhưng count theo khung mới",
+          r.ok and d.get("matched") == 1 and d.get("already") is True
+          and d.get("count") == 0, r.text)
+    scan["session_id"] += "_next"
+    r = requests.post(f"{CAM}/api/esp32/frame", params=scan, data=blank,
+                      headers={"Content-Type": "image/jpeg"})
+    d = r.json()
+    check("Phiên mới: khung trống không lấy kết quả từ preview cũ",
+          r.ok and d.get("matched") == 0 and d.get("count") == 0, r.text)
+
     print("\n--- 6. Camera điện thoại (MJPEG giả lập) ---")
     dark = cv2.imencode(".jpg", np.full(cv2.imdecode(np.frombuffer(A[0], np.uint8),
                                                      1).shape, 12, np.uint8))[1].tobytes()
